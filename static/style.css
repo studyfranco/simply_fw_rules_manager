@@ -1,4 +1,4 @@
-/* Simply IP Sync — KDE Plasma-inspired Dark Theme */
+/* Simply FW Rules Manager — KDE Plasma-inspired Dark Theme */
 /* Breeze Green/Blue accents, #232629 backgrounds */
 
 /* The `:root` block below is byte-identical to the one in `simply_ip_vault`,
@@ -58,11 +58,9 @@ body {
 @keyframes fadeIn {
     from {
         opacity: 0;
-        transform: translateY(6px);
     }
     to {
         opacity: 1;
-        transform: translateY(0);
     }
 }
 
@@ -80,6 +78,11 @@ body {
     width: 100%;
     margin: 0 auto;
     padding: 1.75rem clamp(1rem, 2.5vw, 3rem);
+    transition: opacity var(--transition-base);
+}
+
+.container.hidden {
+    opacity: 0;
 }
 
 /* Header and tabs travel together as one sticky unit, matching the peers' `#top-bar`. */
@@ -116,13 +119,13 @@ body {
 }
 
 .login-card {
-    background-color: var(--bg-card);
-    border: 1px solid var(--border);
+    background-color: #383e45;
+    border: 1px solid #565b63;
     border-radius: var(--radius-lg);
     padding: 2.5rem 2rem;
     margin: auto;
     width: 100%;
-    max-width: 420px;
+    max-width: 440px;
     box-shadow: var(--shadow-lg);
     text-align: center;
     animation: fadeIn var(--transition-slow);
@@ -615,9 +618,58 @@ textarea.input-field {
     line-height: 1.4;
 }
 
-/* RBAC tier chip (Master / Parent / Daughter, per RBAC_MODEL.md §1). Also used for the header
-   chip showing the signed-in key's own tier, which is why the border stands on its own outside a
-   table cell. */
+/* RBAC tier chip (Master / Parent / Daughter, per docs/contracts/RBAC_MODEL.md §1). */
+.identity-pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 0.45rem;
+    padding: 0.3rem 0.8rem;
+    border-radius: 100px;
+    font-size: 0.8rem;
+    font-weight: 600;
+    background-color: rgba(61, 174, 233, 0.12);
+    color: var(--highlight);
+    border: 1px solid rgba(61, 174, 233, 0.35);
+    white-space: nowrap;
+    max-width: 100%;
+}
+
+.identity-pill-master {
+    background-color: rgba(28, 220, 154, 0.15);
+    color: var(--accent);
+    border-color: rgba(28, 220, 154, 0.4);
+}
+
+.identity-pill-parent {
+    background-color: rgba(61, 174, 233, 0.14);
+    color: var(--highlight);
+    border-color: rgba(61, 174, 233, 0.4);
+}
+
+.identity-pill-daughter {
+    background-color: rgba(189, 195, 199, 0.12);
+    color: var(--text-muted);
+    border-color: var(--border);
+}
+
+.identity-pill-dot {
+    width: 7px;
+    height: 7px;
+    border-radius: 50%;
+    background-color: currentColor;
+    flex-shrink: 0;
+}
+
+.identity-pill-name {
+    color: var(--text-main);
+    font-weight: 500;
+    font-family: var(--font-mono);
+    font-size: 0.75rem;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    max-width: 240px;
+}
+
 .badge-tier {
     background-color: rgba(189, 195, 199, 0.1);
     color: var(--text-muted);
@@ -1169,6 +1221,8 @@ textarea.input-field {
 .modal-card {
     width: 100%;
     max-width: clamp(520px, 46vw, 860px);
+    background-color: #383e45;
+    border: 1px solid #565b63;
     box-shadow: var(--shadow-lg);
     animation: fadeIn var(--transition-slow);
 }
@@ -1191,6 +1245,8 @@ textarea.input-field {
 
 #secret-reveal-modal .modal-card {
     max-width: clamp(580px, 48vw, 860px);
+    background-color: #383e45;
+    border: 1px solid #565b63;
 }
 
 .grid-3 {

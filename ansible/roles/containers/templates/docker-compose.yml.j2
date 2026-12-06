@@ -391,6 +391,11 @@ services:
 {% if white_list_ipv6_probe_url | default('') | length > 0 %}
       - IPV6_PROBE_URL={{ white_list_ipv6_probe_url }}
 {% endif %}
+{% if white_list_probe_allowed_origin | default('') | length > 0 %}
+      - PROBE_ALLOWED_ORIGIN={{ white_list_probe_allowed_origin }}
+{% endif %}
+      - AUDIT_LOG_RETENTION_DAYS={{ white_list_audit_log_retention_days | default(365) | int }}
+      - MASTER_BYPASS_LINK_LIMITS={{ white_list_master_bypass_link_limits | default(false) | bool | ternary('true', 'false') }}
     volumes:
       - {{ compose_dir }}/config_simply_white_list:/app/data:rw
       - /etc/localtime:/etc/localtime:ro
@@ -417,6 +422,49 @@ services:
         condition: service_started
 {% endif %}
 {% endif %}
+{% endif %}
+
+{% if deploy_simply_dns_list | default(false) | bool %}
+  simply_dns_list:
+    image: {{ image_dns_list }}
+    container_name: simply_dns_list
+    hostname: simply_dns_list
+    restart: unless-stopped
+    user: "{{ user_dns_list }}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    expose:
+      - "3005"
+    secrets:
+      - dns_list_encryption_key
+    environment:
+      - TZ=Europe/Paris
+      - HOST=0.0.0.0
+      - PORT=3005
+      - RUST_LOG={{ container_log_level }}
+      - DATABASE_URL={{ dns_list_database_url | default('sqlite:///app/data/simply_dns_list.db?mode=rwc', true) }}
+      - DNS_LIST_REQUIRE_ENCRYPTION=true
+      - DNS_LIST_ENCRYPTION_KEY_FILE=/run/secrets/dns_list_encryption_key
+      - MASTER_BOOTSTRAP_FILE=/app/data/master-bootstrap.json
+      - AUDIT_LOG_RETENTION_DAYS={{ dns_list_audit_log_retention_days | default(90) | int }}
+      - SYNC_LOG_RETENTION_DAYS={{ dns_list_sync_log_retention_days | default(30) | int }}
+{% if dns_list_trusted_proxies | default('') | length > 0 %}
+      - TRUSTED_PROXIES={{ dns_list_trusted_proxies }}
+{% endif %}
+{% if dns_list_export_dir | default('') | length > 0 %}
+      - EXPORT_DIR={{ dns_list_export_dir }}
+{% endif %}
+    volumes:
+      - {{ compose_dir }}/config_simply_dns_list:/app/data:rw
+      - /etc/localtime:/etc/localtime:ro
+    tmpfs:
+      - "/run:exec,mode=777"
+      - "/tmp:exec,mode=777"
+      - "/var/tmp:exec,mode=777"
+    networks:
+{{ service_net(docker_net_ext_name, docker_container_ips.simply_dns_list.ext_ipv4, docker_container_ips.simply_dns_list.ext_ipv6) }}
 {% endif %}
 
 secrets:
@@ -446,6 +494,8 @@ secrets:
     file: {{ firewall_secrets_dir }}/whitelist_vault_signing_secret.txt
   whitelist_probe_signing_secret:
     file: {{ firewall_secrets_dir }}/whitelist_probe_signing_secret.txt
+  dns_list_encryption_key:
+    file: {{ firewall_secrets_dir }}/dns_list_encryption_key.txt
 
 networks:
   {{ docker_net_ext_name }}:

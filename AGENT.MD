@@ -1,29 +1,34 @@
 # AGENT.MD — Architectural & Operational Specification (`simply_fw_rules_manager`)
 
-[Goals and deployment boundaries](GOALS.md)
+[Documentation index](docs/INDEX.md) | [Goals and deployment boundaries](docs/specs/GOALS.md)
 
 ## 📑 Document Hierarchy & Source of Truth
-This repository uses a modular documentation structure to optimize context windows for AI Coding Agents. Before making architectural, database, or routing changes, consult the relevant specification file:
-- **[`AGENT.MD`](file:///home/fallrik/Documents/workspaces/simply_fw_rules_manager/AGENT.MD) (This File)**: High-level architecture, core domain logic, security constraints, firewall script generation, Docker discovery, Bash/ShellCheck integrity verification, and strict coding rules.
-- **[`RBAC_MODEL.md`](file:///home/fallrik/Documents/workspaces/simply_fw_rules_manager/RBAC_MODEL.md)**: Cross-service RBAC specification (Master / Parent / Daughter tiers, R1–R7 rules, ownership, oracle discipline).
-- **[`SCHEMA.MD`](file:///home/fallrik/Documents/workspaces/simply_fw_rules_manager/SCHEMA.MD)**: Authoritative SeaORM 2.0 database schema, table definitions, foreign keys, and indexing strategies.
-- **[`API_REFERENCE.md`](file:///home/fallrik/Documents/workspaces/simply_fw_rules_manager/API_REFERENCE.md)**: Complete REST API specification, route payloads, query parameters, and expected HTTP status codes.
-- **[`FILE_MAP.MD`](file:///home/fallrik/Documents/workspaces/simply_fw_rules_manager/FILE_MAP.MD)**: Exhaustive directory and file-by-file codebase map to navigate without running expensive global searches.
-- **[`AGENT_NOTES.MD`](file:///home/fallrik/Documents/workspaces/simply_fw_rules_manager/AGENT_NOTES.MD)**: Living architectural memory, resolved edge cases, and lessons learned.
+This repository uses a modular documentation structure indexed via [`docs/INDEX.md`](docs/INDEX.md) with strictly 2 canonical Markdown files at the root (`README.md` and `AGENT.MD`). Before making architectural, specification, database, UI, or routing changes, consult the relevant file:
+- **[`AGENT.MD`](AGENT.MD) (This File)**: High-level architecture, core domain logic, security constraints, firewall script generation, Docker discovery, Bash/ShellCheck integrity verification, and strict coding rules.
+- **[`docs/INDEX.md`](docs/INDEX.md)**: Role-based navigation map across specs, contracts, architecture, and operational guides.
+- **[`docs/specs/GOALS.md`](docs/specs/GOALS.md)**: Mission, service boundaries, network isolation (`isolate` vs `ext`), and synthetic documentation policy.
+- **[`docs/specs/FEATURES.md`](docs/specs/FEATURES.md)**: Executable STDD specification (`REQ-001`..`REQ-018` + Gherkin scenarios) enforced in `tests_blackbox/`.
+- **[`docs/contracts/RBAC_MODEL.md`](docs/contracts/RBAC_MODEL.md)**: Cross-service RBAC specification (Master / Parent / Daughter tiers, R1–R7 rules, ownership, oracle discipline).
+- **[`docs/contracts/SCHEMA.MD`](docs/contracts/SCHEMA.MD)**: Authoritative SeaORM 2.0 database schema, table definitions, foreign keys, and indexing strategies.
+- **[`docs/contracts/API_REFERENCE.md`](docs/contracts/API_REFERENCE.md)**: Complete REST API specification, route payloads, query parameters, and expected HTTP status codes.
+- **[`docs/contracts/UI_CONTRACT.md`](docs/contracts/UI_CONTRACT.md)**: KDE Plasma Breeze Dark SPA contract, header `.identity-pill`, modal surfaces, and selector inventory.
+- **[`docs/architecture/FILE_MAP.MD`](docs/architecture/FILE_MAP.MD)**: Exhaustive directory and file-by-file codebase map to navigate without running expensive global searches.
 - **[`use-fw-rules-manager`](.agents/skills/use-fw-rules-manager/SKILL.md)**: In-repo Agent Skill and operational cookbook (`CANONICAL_V1`, `OriginalUri`, routes, firewall/feed/Ansible workflows).
 
 ---
 
 ## 🔗 Peer Repository Synchronization (`simply_*` Ecosystem)
 
-`simply_fw_rules_manager` is the **5th standalone service** in the `simply_*` network security ecosystem alongside:
-1. [`simply_ip_vault`](file:///home/fallrik/Documents/workspaces/simply_ip_vault) — Centralized IP banlist/whitelist vault and RBAC authority.
-2. [`simply_hook_executor`](file:///home/fallrik/Documents/workspaces/simply_hook_executor) — Secure webhook & privileged script/SSH execution engine.
-3. [`simply_ip_sync`](file:///home/fallrik/Documents/workspaces/simply_ip_sync) — Threat intelligence feed aggregator (including authenticated JSON feeds like AbuseIPDB) pushing to `simply_ip_vault`.
-4. [`simply_ip_exporter`](file:///home/fallrik/Documents/workspaces/simply_ip_exporter) — High-throughput, unauthenticated plaintext CIDR feed exporter (`/feed/v1/{token_secret}/list.txt`) consumed by `firewall.get.list`.
+`simply_fw_rules_manager` is part of the `simply_*` network security ecosystem alongside:
+1. `simply_ip_vault` — Centralized IP banlist/whitelist vault and RBAC authority.
+2. `simply_hook_executor` — Secure webhook & privileged script/SSH execution engine.
+3. `simply_ip_sync` — Threat intelligence feed aggregator (including authenticated JSON feeds) pushing to `simply_ip_vault`.
+4. `simply_ip_exporter` — High-throughput, unauthenticated plaintext CIDR feed exporter (`/feed/v1/{token_secret}/list.txt`) consumed by `firewall.get.list`.
+5. `simply_white_list` — Temporary invitation whitelist portal backed by scoped `simply_ip_vault` Daughter keys.
+6. `simply_dns_list` — Standalone `ext`-only DNS banlist/whitelist aggregator & exporter.
 
-**100% Repository Independence:** No internal Rust crate is shared between the 5 repositories. Unification is achieved by strict code, schema, cryptographic, and UI alignment across all 5 repositories:
-- **`CANONICAL_V1` HMAC-SHA256 Authentication**: `simply_fw_rules_manager`, `simply_ip_vault`, `simply_ip_sync`, and `simply_ip_exporter` enforce `CANONICAL_V1` signed requests on all `/api/*` routes. (By design, **only `simply_hook_executor`** supports multiple authentication modes on its hook execution routes).
+**100% Repository Independence:** No internal Rust crate is shared between the ecosystem repositories. Unification is achieved by strict code, schema, cryptographic, and UI alignment:
+- **`CANONICAL_V1` HMAC-SHA256 Authentication**: `simply_fw_rules_manager`, `simply_ip_vault`, `simply_ip_sync`, `simply_ip_exporter`, `simply_white_list`, and `simply_dns_list` enforce `CANONICAL_V1` signed requests on all `/api/*` routes. (By design, **only `simply_hook_executor`** supports multiple authentication modes on its hook execution routes).
 - **XChaCha20-Poly1305 Envelope Encryption (`src/crypto.rs`)**: All secrets at rest (`api_keys.signing_secret`, `hook_executor_configs.api_key`, `hook_executor_configs.signing_secret`) are encrypted using `SecretCipher` (`v1.xchacha20poly1305.<nonce_b64>.<ct_b64>`) keyed via `FW_ENCRYPTION_KEY` (or `SIGNING_SECRET_KEY`).
 - **Unified Login Page, CSS & Audit Logs**: Identical login experience, dark enterprise stylesheet (`static/style.css`), and `NOT NULL` denormalized audit attribution (`api_key_id` `ON DELETE SET NULL`, `api_key_name`, `api_key_prefix`, `client_ip`).
 
@@ -51,7 +56,7 @@ On first startup (or via an explicit import API/UI action), the service parses e
   - Includes a self-contained embedded Bash code editor with line numbers, live syntax highlighting, autocomplete/reference sidebar for `firewall.tools` helper functions, and real-time validation output.
 - **Strict Deserialization & Request Ceiling:**
   - All API request payloads MUST use `#[serde(deny_unknown_fields)]` and custom extractors in `src/extract.rs` (`StrictJson`, `OptionalStrictJson`, `StrictPath`, `StrictQuery`) returning structured JSON `{"error": "..."}`.
-  - Router-wide `DefaultBodyLimit::max(MAX_REQUEST_BODY_BYTES)` capped at **3 MiB**, shared with `auth_middleware`.
+  - Router-wide `DefaultBodyLimit::max(config::max_body_bytes())` defaults to **10 MiB** (`MAX_BODY_SIZE_MIB` clamped to `1..=100`, `src/config.rs:DEFAULT_MAX_BODY_MIB`), shared with `auth_middleware`.
 - **Documentation & Panic-Free Policy:**
   - `src/lib.rs` enforces `#![warn(missing_docs)]` and `[lints.clippy] all = "warn", pedantic = "warn"`.
   - Production code and HTTP handlers MUST NOT use `.unwrap()` or `.expect()`. Propagate all errors cleanly via `Result<T, AppError>`.

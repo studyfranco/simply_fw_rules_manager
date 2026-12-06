@@ -7,10 +7,9 @@ on:
     branches: [ "master" ]
 
 jobs:
-  test:
-    name: Test & Security Audit
+  quality-and-traceability:
+    name: Quality & Traceability
     runs-on: ubuntu-latest
-
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -21,8 +20,71 @@ jobs:
           components: rustfmt, clippy
 
       - name: Install cargo-audit
-        run: cargo install cargo-audit --locked
+        run: which cargo-audit || cargo install cargo-audit --locked
 
-      # Includes cargo audit --deny warnings.
-      - name: Run pre-push checks
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --locked --all-targets -- -D warnings
+
+      - name: Run cargo-audit
+        run: cargo audit --deny warnings
+
+      - name: Verify black-box Python syntax
+        run: PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+
+      - name: Verify requirement traceability
+        run: ./scripts/verify_req_traceability.sh
+
+  unit-and-integration:
+    name: Unit & Integration Tests
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+
+      - name: Run pre-push checks and workspace tests
         run: ./scripts/pre_push.sh
+
+  blackbox-and-e2e:
+    name: Black-Box & Live E2E
+    needs: [quality-and-traceability, unit-and-integration]
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+
+      - name: Install cargo-audit
+        run: which cargo-audit || cargo install cargo-audit --locked
+
+      - name: Install Chrome
+        uses: browser-actions/setup-chrome@v2
+        id: chrome
+
+      - name: Build binary
+        run: cargo build --locked
+
+      - name: Run black-box acceptance suite
+        env:
+          CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMIUM_NO_SANDBOX: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          SIMPLY_FW_RULES_MANAGER_BIN: ${{ github.workspace }}/target/debug/simply_fw_rules_manager
+        run: PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py
+
+      - name: Run live E2E suite
+        run: ./scripts/test_e2e.sh

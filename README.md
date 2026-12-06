@@ -1,6 +1,6 @@
 # simply_fw_rules_manager
 
-[Goals and deployment boundaries](GOALS.md)
+[Documentation index](docs/INDEX.md) | [Goals and deployment boundaries](docs/specs/GOALS.md) | [Features & REQs](docs/specs/FEATURES.md)
 
 Simply efficient. Linux firewall & container flow orchestrator.
 
@@ -267,7 +267,7 @@ All endpoints under `/api/*` require canonical request signing:
 
 ### Route Catalogue
 
-For full payload contracts and error models, see [`API_REFERENCE.md`](API_REFERENCE.md), [`RBAC_MODEL.md`](RBAC_MODEL.md), and the [agent skill](.agents/skills/use-fw-rules-manager/SKILL.md).
+For full payload contracts and error models, see [`docs/contracts/API_REFERENCE.md`](docs/contracts/API_REFERENCE.md), [`docs/contracts/RBAC_MODEL.md`](docs/contracts/RBAC_MODEL.md), [`docs/contracts/UI_CONTRACT.md`](docs/contracts/UI_CONTRACT.md), and the [agent skill](.agents/skills/use-fw-rules-manager/SKILL.md).
 
 | Category | Method & Path | Scope Required | Description |
 | :--- | :--- | :--- | :--- |
@@ -301,8 +301,20 @@ For full payload contracts and error models, see [`API_REFERENCE.md`](API_REFERE
 
 ## Testing
 
-Run the full automated test suite (including unit tests, API integration tests, benchmarks, and hygiene verification):
+Run the full automated verification suite (formatting, Clippy, Rust unit/integration/hygiene tests, zero-ignore dependency audit, STDD requirement traceability, black-box API + headless browser tests, and live E2E checks):
 
 ```bash
-cargo test --all-targets
+./scripts/verify_req_traceability.sh
+./scripts/pre_push.sh
+python3 tests_blackbox/run_blackbox.py
+./scripts/test_e2e.sh
 ```
+
+---
+
+## Last Update
+
+- Migrated durable project documentation into indexed `docs/` (`docs/INDEX.md`, `docs/specs/`, `docs/contracts/`, `docs/architecture/`) keeping only `README.md` and `AGENT.MD` at root.
+- Added STDD v1.3.0 executable specifications (`docs/specs/FEATURES.md`), `docs/contracts/UI_CONTRACT.md`, strict black-box test suite (`tests_blackbox/`), `scripts/verify_req_traceability.sh`, and 4-stage CI workflow (`.github/workflows/ci.yml`).
+- Added `simply_dns_list` (`ext`-only, `127.0.0.1:3006 -> ext:3005`, file-based Master bootstrap extraction) and completed `simply_white_list` runtime environment parity in the `ansible/` ecosystem suite.
+- Aligned WebUI header `.identity-pill`, transform-free transitions, and modal/login Breeze Dark surface contrast (`#383e45` / `#565b63`).

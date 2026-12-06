@@ -46,6 +46,8 @@
         --arg exp_sec "$(extract_key simply_ip_exporter 'Signing [Ss]ecret')" \
         --arg wl_key "$(extract_key simply_white_list 'X-API-Key')" \
         --arg wl_sec "$(extract_key simply_white_list 'Signing [Ss]ecret')" \
+        --arg dns_key "$(extract_key simply_dns_list 'X-API-Key')" \
+        --arg dns_sec "$(extract_key simply_dns_list 'Signing [Ss]ecret')" \
         '{
           fw_key: $fw_key,
           fw_sec: $fw_sec,
@@ -58,7 +60,9 @@
           exp_key: $exp_key,
           exp_sec: $exp_sec,
           wl_key: $wl_key,
-          wl_sec: $wl_sec
+          wl_sec: $wl_sec,
+          dns_key: $dns_key,
+          dns_sec: $dns_sec
         }'
   args:
     executable: /bin/bash
@@ -90,7 +94,8 @@
         --arg s "$(ip_for simply_ip_sync {{ docker_net_isolate_name }})" \
         --arg f "$(ip_for simply_fw_rules_manager {{ docker_net_isolate_name }})" \
         --arg w "$(ip_for simply_white_list {{ docker_net_isolate_name }})" \
-        '{vault_ip: $v, hook_ip: $h, exporter_ip: $e, sync_ip: $s, fw_ip: $f, wl_ip: $w}'
+        --arg d "$(ip_for simply_dns_list {{ docker_net_ext_name }})" \
+        '{vault_ip: $v, hook_ip: $h, exporter_ip: $e, sync_ip: $s, fw_ip: $f, wl_ip: $w, dns_ip: $d}'
   args:
     executable: /bin/bash
   register: live_container_ips_raw
@@ -164,6 +169,14 @@
       }}
     effective_wl_api_key: "{{ hostvars[inventory_hostname].local_wl_api_key | default(extracted_master_creds.wl_key, true) | default('', true) }}"
     effective_wl_signing_secret: "{{ hostvars[inventory_hostname].local_wl_signing_secret | default(extracted_master_creds.wl_sec, true) | default('', true) }}"
+    effective_dns_list_host_url: >-
+      {{
+        ('http://' ~ ((live_container_ips_raw.stdout | default('{}') | from_json).dns_ip) ~ ':3005')
+        if ((live_container_ips_raw.stdout | default('{}') | from_json).dns_ip | default('') | length > 0)
+        else (('http://' ~ docker_container_ips.simply_dns_list.ext_ipv4 ~ ':3005') if (docker_pin_container_ips | default(true) | bool) else 'http://127.0.0.1:3006')
+      }}
+    effective_dns_list_api_key: "{{ hostvars[inventory_hostname].local_dns_list_api_key | default(extracted_master_creds.dns_key, true) | default('', true) }}"
+    effective_dns_list_signing_secret: "{{ hostvars[inventory_hostname].local_dns_list_signing_secret | default(extracted_master_creds.dns_sec, true) | default('', true) }}"
     effective_configure_vault_whitelist: >-
       {{
         (configure_vault_whitelist | bool)
@@ -237,6 +250,17 @@
   retries: 20
   delay: 2
   when: deploy_simply_white_list | bool
+
+- name: Wait for local simply_dns_list readiness endpoint
+  ansible.builtin.uri:
+    url: "{{ effective_dns_list_host_url }}/ready"
+    status_code: [200]
+    timeout: 5
+  register: dns_list_ready
+  until: dns_list_ready.status is defined and dns_list_ready.status == 200
+  retries: 20
+  delay: 2
+  when: deploy_simply_dns_list | default(false) | bool
 
 # ==============================================================================
 # 1. simply_hook_executor: SSH Credential, SSH Target, 4 Hooks, and API Keys
@@ -1827,6 +1851,7 @@
       - "Firewall Block Webhook (send_normalized_ipv6=true): {{ 'Enabled' if (vault_enable_ban_webhook | bool and (vault_mode == 'local' or (vault_ban_webhook_url | default('') | length > 0))) else 'Skipped' }}"
       - "AbuseIPDB Integration (send_normalized_ipv6=false): {{ 'Enabled' if (abuseipdb_api_key | default('') | length > 0) else 'Skipped (no API key provided)' }}"
       - "Simply White List Service: {{ ('Enabled (host http://127.0.0.1:3005 -> isolate:3004)') if (deploy_simply_white_list | bool) else 'Disabled (deploy_simply_white_list=false)' }}"
+      - "Simply DNS List Service: {{ ('Enabled (host http://127.0.0.1:3006 -> ext:3005, ext-only)') if (deploy_simply_dns_list | default(false) | bool) else 'Disabled (deploy_simply_dns_list=false)' }}"
       - "Vault Whitelist Group & Target ipset: {{ (vault_whitelist_group_name ~ ' -> ' ~ (firewall_whitelist_ipset_name | default('special_guest'))) if (effective_configure_vault_whitelist | bool or (deploy_simply_white_list | bool)) else 'Disabled' }}"
       - "Whitelist Webhooks (Allow + dedicated Revoke, send_normalized_ipv6=false): {{ 'Enabled' if (effective_configure_vault_whitelist | bool and (vault_mode == 'local' or (vault_whitelist_webhook_url | default('') | length > 0))) else 'Skipped' }}"
       - "Simply IP Exporter Banlist Feed URL: {{ effective_exporter_feed_url if (effective_exporter_feed_url | default('') | length > 0) else 'Disabled (deploy_simply_ip_exporter=false)' }}"

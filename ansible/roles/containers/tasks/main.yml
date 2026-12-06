@@ -21,6 +21,7 @@
     - { path: "{{ compose_dir }}/config_simply_ip_sync", owner: "1126", group: "1126", mode: "0700" }
     - { path: "{{ compose_dir }}/config_simply_ip_exporter", owner: "1125", group: "1125", mode: "0700" }
     - { path: "{{ compose_dir }}/config_simply_white_list", owner: "1129", group: "1129", mode: "0700" }
+    - { path: "{{ compose_dir }}/config_simply_dns_list", owner: "10001", group: "10001", mode: "0700" }
     - { path: "{{ compose_dir }}/postgres_data", owner: "70", group: "70", mode: "0700" }
 
 - name: Ensure persistent postgres_password when database_type is postgres_container and none was provided
@@ -77,6 +78,7 @@
     - { name: exporter_encryption_key, owner: "1125", group: "1125" }
     - { name: whitelist_encryption_key, owner: "1129", group: "1129" }
     - { name: whitelist_probe_signing_secret, owner: "1129", group: "1129" }
+    - { name: dns_list_encryption_key, owner: "10001", group: "10001" }
     - { name: hook_executor_signing_secret, owner: "1128", group: "1128" }
     - { name: hook_executor_api_key, owner: "1128", group: "1128" }
     - { name: vault_api_key, owner: "1125", group: "1125" }
@@ -97,6 +99,7 @@
     - { name: exporter_encryption_key, owner: "1125", group: "1125" }
     - { name: whitelist_encryption_key, owner: "1129", group: "1129" }
     - { name: whitelist_probe_signing_secret, owner: "1129", group: "1129" }
+    - { name: dns_list_encryption_key, owner: "10001", group: "10001" }
     - { name: hook_executor_signing_secret, owner: "1128", group: "1128" }
     - { name: hook_executor_api_key, owner: "1128", group: "1128" }
     - { name: vault_api_key, owner: "1125", group: "1125" }
@@ -210,7 +213,7 @@
     cmd: |
       set -euo pipefail
       NETS_TO_CHECK=("{{ docker_net_isolate_name }}")
-      {% if (deploy_simply_ip_sync | default(false) | bool) or (hook_executor_allow_ext_network | default(false) | bool) or (vault_allow_ext_network | default(false) | bool) or ((deploy_simply_white_list | default(false) | bool) and (white_list_allow_ext_network | default(false) | bool)) %}
+      {% if (deploy_simply_ip_sync | default(false) | bool) or (hook_executor_allow_ext_network | default(false) | bool) or (vault_allow_ext_network | default(false) | bool) or ((deploy_simply_white_list | default(false) | bool) and (white_list_allow_ext_network | default(false) | bool)) or (deploy_simply_dns_list | default(false) | bool) %}
       NETS_TO_CHECK+=("{{ docker_net_ext_name }}")
       {% endif %}
       for net in "${NETS_TO_CHECK[@]}"; do
@@ -264,6 +267,7 @@
               simply_ip_exporter) echo 3002 ;;
               simply_ip_sync) echo 3003 ;;
               simply_white_list) echo 3004 ;;
+              simply_dns_list) echo 3005 ;;
               *) echo "" ;;
             esac
           }
@@ -274,6 +278,9 @@
           for attempt in $(seq 1 30); do
             pending=0
             for svc in $SERVICES; do
+              if [ "$svc" = "simply_dns_list" ] && [ -s "{{ compose_dir }}/config_simply_dns_list/master-bootstrap.json" ]; then
+                continue
+              fi
               logs_clean=$(docker logs "$svc" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' || true)
               if printf '%s\n' "$logs_clean" | grep -qi "Signing secret"; then
                 continue
@@ -302,17 +309,29 @@
         cmd: |
           set -euo pipefail
           OUTPUT_FILE="{{ firewall_dir }}/master_key"
+          DNS_BOOTSTRAP="{{ compose_dir }}/config_simply_dns_list/master-bootstrap.json"
           umask 077
           rm -f "${OUTPUT_FILE}"
           touch "${OUTPUT_FILE}"
 
-          for svc in simply_fw_rules_manager simply_hook_executor simply_ip_vault simply_ip_sync simply_ip_exporter simply_white_list; do
+          for svc in simply_fw_rules_manager simply_hook_executor simply_ip_vault simply_ip_sync simply_ip_exporter simply_white_list simply_dns_list; do
             if docker compose -f {{ compose_dir }}/docker-compose.yml ps --services | grep -q "^${svc}$"; then
               echo "=== [${svc}] ===" >> "${OUTPUT_FILE}"
-              (docker logs "${svc}" 2>&1 || true) \
-                | sed -E 's/\x1b\[[0-9;]*m//g' \
-                | grep -iE "(║[[:space:]]*)?(X-API-Key|Signing secret)" \
-                | sed -E 's/^.*║[[:space:]]*//; s/^[[:space:]]+//; s/[[:space:]]*║.*$//; s/^[Ss]igning [Ss]ecret[[:space:]]*:/Signing secret :/' >> "${OUTPUT_FILE}" || true
+              if [ "$svc" = "simply_dns_list" ]; then
+                if [ -s "$DNS_BOOTSTRAP" ]; then
+                  api_key=$(jq -r '.api_key // empty' "$DNS_BOOTSTRAP")
+                  signing_secret=$(jq -r '.signing_secret // empty' "$DNS_BOOTSTRAP")
+                  if [ -n "$api_key" ] && [ -n "$signing_secret" ]; then
+                    printf 'X-API-Key      : %s\nSigning secret : %s\n' "$api_key" "$signing_secret" >> "${OUTPUT_FILE}"
+                  fi
+                  rm -f "$DNS_BOOTSTRAP"
+                fi
+              else
+                (docker logs "${svc}" 2>&1 || true) \
+                  | sed -E 's/\x1b\[[0-9;]*m//g' \
+                  | grep -iE "(║[[:space:]]*)?(X-API-Key|Signing secret)" \
+                  | sed -E 's/^.*║[[:space:]]*//; s/^[[:space:]]+//; s/[[:space:]]*║.*$//; s/^[Ss]igning [Ss]ecret[[:space:]]*:/Signing secret :/' >> "${OUTPUT_FILE}" || true
+              fi
               echo "" >> "${OUTPUT_FILE}"
             fi
           done
@@ -397,9 +416,22 @@
           if [ -z "${MISSING// /}" ]; then
             exit 0
           fi
+          DNS_BOOTSTRAP="{{ compose_dir }}/config_simply_dns_list/master-bootstrap.json"
+          dns_cip=""
           for attempt in $(seq 1 20); do
             pending=0
             for svc in $MISSING; do
+              if [ "$svc" = "simply_dns_list" ]; then
+                if [ -s "$DNS_BOOTSTRAP" ]; then
+                  continue
+                fi
+                dns_cip=$(docker inspect -f '{% raw %}{{range .NetworkSettings.Networks}}{{if .IPAddress}}{{.IPAddress}} {{end}}{{end}}{% endraw %}' "$svc" 2>/dev/null | awk '{print $1}' || true)
+                if [ "$attempt" -ge 5 ] && [ -n "$dns_cip" ] && curl -fsS --max-time 2 "http://${dns_cip}:3005/ready" >/dev/null 2>&1; then
+                  continue
+                fi
+                pending=1
+                break
+              fi
               logs_clean=$(docker logs "$svc" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' || true)
               if ! printf '%s\n' "$logs_clean" | grep -qi "Signing secret"; then
                 pending=1
@@ -410,6 +442,18 @@
             sleep 2
           done
           for svc in $MISSING; do
+            if [ "$svc" = "simply_dns_list" ]; then
+              if [ -s "$DNS_BOOTSTRAP" ]; then
+                api_key=$(jq -r '.api_key // empty' "$DNS_BOOTSTRAP")
+                signing_secret=$(jq -r '.signing_secret // empty' "$DNS_BOOTSTRAP")
+                if [ -n "$api_key" ] && [ -n "$signing_secret" ]; then
+                  echo "=== [${svc}] ===" >> "${OUTPUT_FILE}"
+                  printf 'X-API-Key      : %s\nSigning secret : %s\n\n' "$api_key" "$signing_secret" >> "${OUTPUT_FILE}"
+                fi
+                rm -f "$DNS_BOOTSTRAP"
+              fi
+              continue
+            fi
             logs_clean=$(docker logs "$svc" 2>&1 | sed -E 's/\x1b\[[0-9;]*m//g' || true)
             if printf '%s\n' "$logs_clean" | grep -qi "Signing secret"; then
               echo "=== [${svc}] ===" >> "${OUTPUT_FILE}"

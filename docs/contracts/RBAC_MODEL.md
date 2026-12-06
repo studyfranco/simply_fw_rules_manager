@@ -6,16 +6,17 @@
 
 ## 1. Authentication (`CANONICAL_V1` Only)
 
-All `/api/*` endpoints require the 4 mandatory headers:
-- `Authorization: Bearer <api_key>`
-- `X-Timestamp: <unix_epoch_seconds>` (within $\pm 300\text{ s}$)
-- `X-Nonce: <unique_nonce>` (8–128 ASCII chars, tracked in `ReplayGuard`)
-- `X-Signature: <hex_hmac_sha256>`
+All `/api/*` endpoints require the 3 mandatory headers:
+- `X-API-Key`: 64-character hex API key identifier
+- `X-Timestamp`: UTC Unix epoch seconds (within ±300 s)
+- `X-Signature-256`: `sha256=<hex_hmac_sha256>`
 
 Canonical message:
 ```text
-<METHOD>\n<URI_PATH_AND_QUERY>\n<TIMESTAMP>\n<NONCE>\n<RAW_BODY_BYTES>
+<METHOD>\n<ORIGINAL_URI_PATH_AND_QUERY>\n<TIMESTAMP>\n<RAW_BODY_UTF8>
 ```
+
+`ReplayGuard` tracks `(key_id, timestamp, signature)` tuples for single-use enforcement within the validity window.
 
 ---
 

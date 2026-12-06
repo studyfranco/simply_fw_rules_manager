@@ -27,7 +27,7 @@ Every `/api/*` route requires three headers (see `src/middleware.rs` and `src/cr
 
 - **`OriginalUri` rule:** `auth_middleware` extracts `OriginalUri` (falling back to the request URI) before Axum's `/api` nesting strips prefixes. If a reverse proxy forwards `/fw/api/firewall/settings?foo=1` without rewriting, sign `/fw/api/firewall/settings?foo=1`; if accessed directly at `https://fw.example.test/api/firewall/settings`, sign `/api/firewall/settings`.
 - **Replay protection:** `(key_id, timestamp, signature)` tuples are single-use within the replay window.
-- **Request limits & strict JSON:** Bodies are capped at 3 MiB (`MAX_BODY_SIZE_MIB` / `DefaultBodyLimit`) and payloads reject unknown fields (`#[serde(deny_unknown_fields)]`).
+- **Request limits & strict JSON:** Bodies default to 10 MiB (`MAX_BODY_SIZE_MIB` / `DefaultBodyLimit`) and payloads reject unknown fields (`#[serde(deny_unknown_fields)]`). For full documentation see `docs/INDEX.md`.
 
 ### Example `curl` + `openssl` Call (RFC 2606 / RFC 5737)
 

@@ -109,6 +109,9 @@ docker_container_ips:
     isolate_ipv6: "fd10:1993:1000:1199::2:fa18"
     ext_ipv4: "10.124.250.18"
     ext_ipv6: "fd10:1993:1000:1199::1:fa18"
+  simply_dns_list:
+    ext_ipv4: "10.124.250.19"
+    ext_ipv6: "fd10:1993:1000:1199::1:fa19"
 
 # Firewall Directory & System Locations
 firewall_dir: "/etc/firewall"
@@ -125,6 +128,7 @@ user_ip_vault: "1124:1124"
 user_ip_sync: "1126:1126"
 user_ip_exporter: "1125:1125"
 user_white_list: "1129:1129"
+user_dns_list: "10001:10001"
 
 # SSH Exposure & Initial Bootstrap Firewall Policy
 # Options for ssh_access_mode: "whitelist_only" | "country_restricted" | "worldwide"
@@ -162,6 +166,7 @@ remote_vault_signing_secret: ""
 deploy_simply_ip_sync: false
 deploy_simply_ip_exporter: false
 deploy_simply_white_list: false
+deploy_simply_dns_list: false
 
 # Whitelist Vault & Firewall Orchestration
 # Empty string / "auto" defaults to true whenever deploy_simply_white_list is true.
@@ -185,6 +190,16 @@ white_list_cleanup_minute: 0
 white_list_trusted_proxies: ""
 white_list_ipv4_probe_url: ""
 white_list_ipv6_probe_url: ""
+white_list_probe_allowed_origin: ""
+white_list_audit_log_retention_days: 365
+white_list_master_bypass_link_limits: false
+
+# simply_dns_list Runtime Policy (used when deploy_simply_dns_list is true; strictly ext-only)
+dns_list_database_url: ""
+dns_list_trusted_proxies: ""
+dns_list_audit_log_retention_days: 90
+dns_list_sync_log_retention_days: 30
+dns_list_export_dir: ""
 
 # simply_ip_exporter Default Endpoints (when deploy_simply_ip_exporter is true)
 exporter_endpoint_name: "Firewall Banlist"
@@ -345,6 +360,7 @@ image_ip_vault: "ghcr.io/studyfranco/simply_ip_vault:master"
 image_ip_sync: "ghcr.io/studyfranco/simply_ip_sync:master"
 image_ip_exporter: "ghcr.io/studyfranco/simply_ip_exporter:master"
 image_white_list: "ghcr.io/studyfranco/simply_white_list:master"
+image_dns_list: "ghcr.io/studyfranco/simply_dns_list:master"
 
 # Systemd Timers & Scheduled Automation
 enable_blocklist_update_timer: true

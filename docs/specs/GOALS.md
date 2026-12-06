@@ -14,12 +14,13 @@ Its scope excludes host-level command execution, IP reputation storage, threat-f
 | `simply_ip_sync` | Fetches external reputation feeds and pushes records to the vault. | `isolate` and `ext` |
 | `simply_ip_exporter` | Reads vault data and serves plaintext CIDR feeds for firewall consumers. | `isolate` only |
 | `simply_white_list` | Discovers and synchronizes allowed addresses with the vault. | `isolate` by default. Optional `ext` via `white_list_allow_ext_network`. |
+| `simply_dns_list` | Aggregates DNS banlists/whitelists and serves raw DNS blocklist feeds. | `ext` only |
 
 `socket_proxy` mediates Docker API access for container discovery. `fail2ban` detects abuse in service logs and can feed ban events into the vault integration. `simply_postgres` provides PostgreSQL persistence when enabled.
 
 ## Network isolation
 
-The [Ansible inventory](ansible/inventory/group_vars/all.yml) defines `isolate` as the internal bridge (`10.123.0.0/16`) for service-to-service traffic and `ext` as the egress-capable bridge (`10.124.0.0/16`). The sync service uses `ext` for outbound feeds and `isolate` to reach the vault. Preserve the network memberships in the table when extending the deployment.
+The [Ansible inventory](../../ansible/inventory/group_vars/all.yml) defines `isolate` as the internal bridge (`10.123.0.0/16`) for service-to-service traffic and `ext` as the egress-capable bridge (`10.124.0.0/16`). The sync service uses `ext` for outbound feeds and `isolate` to reach the vault. Preserve the network memberships in the table when extending the deployment.
 
 A reverse proxy can reach an opted-in backend over `ext` or forward through a host-loopback listener managed by `localDockerTCP`. Use the host-loopback route for proxy access to strictly isolated backends and keep their container memberships unchanged.
 
@@ -29,4 +30,4 @@ Use synthetic data throughout examples, fixtures, and onboarding. Keep productio
 
 ## Agent skill
 
-- [Use `simply_fw_rules_manager`](.agents/skills/use-fw-rules-manager/SKILL.md): Operational cookbook for `CANONICAL_V1` API calls, `OriginalUri` signing, `isolate` network boundaries, firewall rule/feed management, and Ansible deployment.
+- [Use `simply_fw_rules_manager`](../../.agents/skills/use-fw-rules-manager/SKILL.md): Operational cookbook for `CANONICAL_V1` API calls, `OriginalUri` signing, `isolate` network boundaries, firewall rule/feed management, and Ansible deployment.

@@ -6,5 +6,8 @@ target/*
 *.db-shm
 .claude/*
 example/*
+data/*
+__pycache__/
+*.pyc
 ansible/inventory/hosts.ini
 ansible/*.retry

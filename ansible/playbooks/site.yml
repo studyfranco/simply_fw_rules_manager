@@ -51,6 +51,11 @@
       default: "no"
       private: false
 
+    - name: input_deploy_dns_list
+      prompt: "Deploy simply_dns_list DNS banlist/whitelist aggregator (ext-only)? (yes/no) [press Enter for 'no']"
+      default: "no"
+      private: false
+
     - name: input_configure_vault_whitelist
       prompt: "Configure Vault whitelist group + hook_executor/get.list integration? (yes/no/auto) [press Enter for 'auto' = yes if simply_white_list enabled]"
       default: "auto"
@@ -108,6 +113,7 @@
         deploy_simply_ip_sync: "{{ (input_deploy_sync | bool) if (input_deploy_sync != 'no') else (deploy_simply_ip_sync | default(false) | bool) }}"
         deploy_simply_ip_exporter: "{{ (input_deploy_exporter | bool) if (input_deploy_exporter != 'no') else (deploy_simply_ip_exporter | default(false) | bool) }}"
         deploy_simply_white_list: "{{ (input_deploy_white_list | bool) if (input_deploy_white_list != 'no') else (deploy_simply_white_list | default(false) | bool) }}"
+        deploy_simply_dns_list: "{{ (input_deploy_dns_list | bool) if (input_deploy_dns_list != 'no') else (deploy_simply_dns_list | default(false) | bool) }}"
         vault_allow_ext_network: "{{ (input_vault_allow_ext_network | bool) if (input_vault_allow_ext_network != 'no') else (vault_allow_ext_network | default(false) | bool) }}"
         hook_executor_allow_ext_network: "{{ (input_hook_executor_allow_ext_network | bool) if (input_hook_executor_allow_ext_network != 'no') else (hook_executor_allow_ext_network | default(false) | bool) }}"
         firewall_whitelist_ipset_name: "{{ input_firewall_whitelist_ipset_name if (input_firewall_whitelist_ipset_name != 'special_guest') else (firewall_whitelist_ipset_name | default('special_guest')) }}"

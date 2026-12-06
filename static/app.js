@@ -121,19 +121,18 @@ class ApiClient {
     this.signingSecret = signingSecret;
     this.requestBase = detectMountPrefix();
     this.signingBase = normalizeSigningBase(apiBaseOverride);
-    this._lastSigSec = 0;
-    this._lastSigKey = "";
+    this._lastTsByKey = new Map();
   }
 
   async request(method, path, bodyObj, isRetry = false) {
     const body = bodyObj === undefined ? "" : JSON.stringify(bodyObj);
     let nowSec = Math.floor(Date.now() / 1000);
     const sigKey = `${method}\n${this.signingBase}${path}\n${body}`;
-    if (sigKey === this._lastSigKey && nowSec <= this._lastSigSec) {
-      nowSec = this._lastSigSec + 1;
+    const prevSec = this._lastTsByKey.get(sigKey);
+    if (prevSec !== undefined && nowSec <= prevSec) {
+      nowSec = prevSec + 1;
     }
-    this._lastSigKey = sigKey;
-    this._lastSigSec = nowSec;
+    this._lastTsByKey.set(sigKey, nowSec);
 
     const timestamp = String(nowSec);
     const canonical = `${method}\n${this.signingBase}${path}\n${timestamp}\n${body}`;
@@ -279,9 +278,21 @@ async function attemptSignIn(apiKey, signingSecret) {
   const tier = describeTier(me);
   const badge = document.getElementById("current-key-tier");
   if (badge) {
-    badge.textContent = tier.label;
+    badge.replaceChildren();
+    const dot = document.createElement("span");
+    dot.className = "identity-pill-dot";
+    const tierSpan = document.createElement("span");
+    tierSpan.textContent = tier.label;
+    badge.appendChild(dot);
+    badge.appendChild(tierSpan);
+    if (me.name) {
+      const nameSpan = document.createElement("span");
+      nameSpan.className = "identity-pill-name";
+      nameSpan.textContent = me.name;
+      badge.appendChild(nameSpan);
+    }
     badge.title = tier.title;
-    badge.className = `badge badge-tier badge-tier-${tier.tier}`;
+    badge.className = `identity-pill identity-pill-${tier.tier}`;
   }
 
   document.getElementById("keys-tab-btn")?.classList.toggle("hidden", !(me.is_master || me.can_manage_keys));
@@ -798,14 +809,14 @@ function showZoneRuleForm(existing) {
           </div>
         </div>
         <div class="form-group" style="grid-column: 1 / -1;display:flex;align-items:center;gap:1rem;">
-          <label><input type="checkbox" id="zr-enabled" ${!existing || existing.enabled ? "checked" : ""}> Règle activée</label>
+          <label class="checkbox-container"><input type="checkbox" id="zr-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Règle activée</span></label>
           <label for="zr-order">Ordre:</label>
           <input type="number" id="zr-order" class="input-field font-mono" style="width:90px;" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
-      <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+      <div class="form-actions" style="margin-top:0.75rem;">
         <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
-        <button type="button" id="zr-cancel" class="btn btn-secondary">Annuler</button>
+        <button type="button" id="zr-cancel" class="btn btn-cancel">Annuler</button>
       </div>
     </form>
   `, "zr-cancel");
@@ -1099,14 +1110,14 @@ function showDockerRuleForm(existing) {
           <input type="text" id="dkr-comment" class="input-field" value="${escapeHtml(existing?.comment || "")}">
         </div>
         <div class="form-group" style="display:flex;align-items:center;gap:1rem;padding-top:1.5rem;">
-          <label><input type="checkbox" id="dkr-enabled" ${!existing || existing.enabled ? "checked" : ""}> Règle activée</label>
+          <label class="checkbox-container"><input type="checkbox" id="dkr-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Règle activée</span></label>
           <label for="dkr-order">Ordre:</label>
           <input type="number" id="dkr-order" class="input-field font-mono" style="width:90px;" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
-      <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+      <div class="form-actions" style="margin-top:0.75rem;">
         <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
-        <button type="button" id="dkr-cancel" class="btn btn-secondary">Annuler</button>
+        <button type="button" id="dkr-cancel" class="btn btn-cancel">Annuler</button>
       </div>
     </form>
   `, "dkr-cancel");
@@ -1442,14 +1453,14 @@ function showBlocklistForm(existing) {
           <input type="text" id="bl-desc" class="input-field" value="${escapeHtml(existing?.description || "")}">
         </div>
         <div class="form-group" style="display:flex;align-items:center;gap:1rem;padding-top:1.5rem;">
-          <label><input type="checkbox" id="bl-enabled" ${!existing || existing.enabled ? "checked" : ""}> Activer dans <code>firewall.get.list</code></label>
+          <label class="checkbox-container"><input type="checkbox" id="bl-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Activer dans <code>firewall.get.list</code></span></label>
           <label for="bl-order">Ordre:</label>
           <input type="number" id="bl-order" class="input-field font-mono" style="width:90px;" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
-      <div style="display:flex;gap:0.5rem;margin-top:0.75rem;">
+      <div class="form-actions" style="margin-top:0.75rem;">
         <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
-        <button type="button" id="bl-cancel" class="btn btn-secondary">Annuler</button>
+        <button type="button" id="bl-cancel" class="btn btn-cancel">Annuler</button>
       </div>
     </form>
   `, "bl-cancel");

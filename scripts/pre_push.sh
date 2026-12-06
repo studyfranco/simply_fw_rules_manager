@@ -27,3 +27,10 @@ fi
 
 cargo audit --deny warnings
 bash -n scripts/test_e2e.sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+./scripts/verify_req_traceability.sh
+PYTHONDONTWRITEBYTECODE=1 python3 -B - <<'PY'
+import pathlib, yaml
+for p in sorted(pathlib.Path("ansible").rglob("*.yml")):
+    yaml.safe_load(p.read_text(encoding="utf-8"))
+PY

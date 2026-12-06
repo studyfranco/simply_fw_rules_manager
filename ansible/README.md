@@ -38,6 +38,7 @@ flowchart TD
 
     subgraph NetExt ["Docker Network: ext (10.124.0.0/16) - Internet Access"]
         SIS["simply_ip_sync (:3003, Optional)"]
+        SDL["simply_dns_list (:3005 -> 127.0.0.1:3006, Optional, ext-only)"]
         EXT_OPT["Optional commented/opt-in ext on SHE / SIV / SWL"]
         ABUSE["AbuseIPDB API v2"]
     end
@@ -66,9 +67,9 @@ flowchart TD
 ### Key Principles:
 1. **Network Namespace & ICC Isolation (Zero Compose `ports:`):**
    - `simply_fw_rules_manager`, `simply_ip_exporter`, `fail2ban`, `socket_proxy`, and `simply_postgres` run strictly on the `isolate` Docker bridge (`10.123.0.0/16` + IPv6 `fd10:1993:1000:1199::2:0/112`, `enable_icc: false`) with no `ext` interface.
-   - `simply_hook_executor`, `simply_ip_vault`, and optional `simply_white_list` also stay `isolate`-only by default; their `ext:` network entries remain commented out in `docker-compose.yml` unless `*_allow_ext_network: true` is explicitly requested. `simply_ip_sync` attaches to `isolate` + `ext` so it can pull upstream threat feeds.
+   - `simply_hook_executor`, `simply_ip_vault`, and optional `simply_white_list` also stay `isolate`-only by default; their `ext:` network entries remain commented out in `docker-compose.yml` unless `*_allow_ext_network: true` is explicitly requested. `simply_ip_sync` attaches to `isolate` + `ext` so it can pull upstream threat feeds, while optional `simply_dns_list` attaches strictly to `ext` only (and extracts its Master credentials via private `/app/data/master-bootstrap.json`).
    - `docker-compose.yml` bans host `ports:` bindings completely (`expose:` only) so `docker-proxy` and default Docker chains cannot bypass the firewall.
-   - Inter-container communication (`dockerAccessBetweenThem`) and host loopback forwarding (`localDockerTCP` on `127.0.0.1:3000..3005` over `isolate`) are managed solely by Linux `iptables` / `ip6tables` chains via `/etc/firewall/firewall`.
+   - Inter-container communication (`dockerAccessBetweenThem`) and host loopback forwarding (`localDockerTCP` on `127.0.0.1:3000..3006` over `isolate`/`ext`) are managed solely by Linux `iptables` / `ip6tables` chains via `/etc/firewall/firewall`.
    - `/etc/docker/daemon.json` enables IPv6 (`ipv6: true`, `ip6tables: true`, `fixed-cidr-v6`, and IPv6 `default-address-pools`).
 2. **Privilege Separation via `hookexecutor`:**
    - Dedicated unprivileged system user `hookexecutor` on the host.
@@ -100,7 +101,7 @@ flowchart TD
 
 ## 2. Pinned Container IPs & Loopback Mapping (`localDockerTCP`)
 
-`docker-compose.yml` uses `expose:` only (no `ports:`) and pins static IPv4/IPv6 addresses (`docker_pin_container_ips: true`, `docker_pin_container_ipv6: true`) in the reserved high host range (`.250.10..18` / `:fa10..fa18`) so container IPs never drift across restarts or collide with Docker dynamic IPAM allocations (`.0.2+`). When `firewall.settings` is active, `/etc/firewall/firewall` maps host loopback `127.0.0.1` ports to `isolate` container bridges via `localDockerTCP`:
+`docker-compose.yml` uses `expose:` only (no `ports:`) and pins static IPv4/IPv6 addresses (`docker_pin_container_ips: true`, `docker_pin_container_ipv6: true`) in the reserved high host range (`.250.10..19` / `:fa10..fa19`) so container IPs never drift across restarts or collide with Docker dynamic IPAM allocations (`.0.2+`). When `firewall.settings` is active, `/etc/firewall/firewall` maps host loopback `127.0.0.1` ports to `isolate` / `ext` container bridges via `localDockerTCP`:
 
 | Service | Host Loopback (`localDockerTCP`) | Pinned `isolate` IPv4 / IPv6 | `ext` Network & Pinned IPv4 / IPv6 | Port (`expose`) | Purpose |
 | :--- | :--- | :--- | :--- | :--- | :--- |
@@ -113,6 +114,7 @@ flowchart TD
 | **`simply_postgres`** | `—` | `10.123.250.16` / `fd10:1993:1000:1199::2:fa16` | `—` | `5432` | Optional containerized PostgreSQL database |
 | **`fail2ban`** | `—` | `10.123.250.17` / `fd10:1993:1000:1199::2:fa17` | `—` | `—` | Log-based intrusion prevention calling `simply_hook_executor` |
 | **`simply_white_list`** | `127.0.0.1:3005` | `10.123.250.18` / `fd10:1993:1000:1199::2:fa18` | `10.124.250.18` / `fd10:1993:1000:1199::1:fa18` *(opt)* | `3004` | Optional temporary whitelist portal with Vault Daughter key |
+| **`simply_dns_list`** | `127.0.0.1:3006` | `— (ext-only)` | `10.124.250.19` / `fd10:1993:1000:1199::1:fa19` | `3005` | Optional `ext`-only DNS banlist/whitelist aggregator & exporter (`127.0.0.1:3006 -> ext:3005`) |
 
 > Host scripts (`firewall.report`, `firewall.get.list`) resolve live container bridge IPs on `isolate` via `get_container_ipv4_on_network` in `firewall.tools` and fall back to the pinned `isolate` IP (or `127.0.0.1` if pinning is disabled). `firewall.rules.special` also restricts `isolate` SSH access strictly to `simply_hook_executor`'s pinned IP (`10.123.250.11` / `fd10:1993:1000:1199::2:fa11`). *(opt)* services leave `ext` commented out in `docker-compose.yml` unless their `*_allow_ext_network` variable is `true`.
 
@@ -191,7 +193,7 @@ ansible-playbook playbooks/site.yml
 #### Mode B: Headless / Automated Execution
 Pass variables directly on the command line or via `inventory/group_vars/all.yml`:
 ```bash
-ansible-playbook playbooks/site.yml -e "database_type=sqlite vault_mode=local vault_normalize_ipv6_to_48=true deploy_simply_ip_sync=true deploy_simply_ip_exporter=true deploy_simply_white_list=true"
+ansible-playbook playbooks/site.yml -e "database_type=sqlite vault_mode=local vault_normalize_ipv6_to_48=true deploy_simply_ip_sync=true deploy_simply_ip_exporter=true deploy_simply_white_list=true deploy_simply_dns_list=true"
 ```
 
 #### Mode C: Step-by-Step Execution
@@ -233,6 +235,15 @@ ansible-playbook playbooks/05_vault_integration.yml
 | `deploy_simply_ip_sync` | `false` | Deploy & pre-configure threat feed aggregator (`simply_ip_sync`) with Serv1 groups. |
 | `deploy_simply_ip_exporter` | `false` | Deploy raw IP/CIDR feed exporter (`simply_ip_exporter`) & wire into `firewall.get.list`. |
 | `deploy_simply_white_list` | `false` | Deploy optional `simply_white_list` portal with a strictly scoped Vault Daughter key (`Main_Whitelist` only). |
+| `white_list_probe_allowed_origin` | `""` | Optional CORS origin (`PROBE_ALLOWED_ORIGIN`) for `simply_white_list` dual-stack browser probes. |
+| `white_list_audit_log_retention_days` | `365` | Days to retain `simply_white_list` audit logs (`AUDIT_LOG_RETENTION_DAYS`). |
+| `white_list_master_bypass_link_limits` | `false` | Permit Master API keys to bypass per-link TTL/max-use limits (`MASTER_BYPASS_LINK_LIMITS`). |
+| `deploy_simply_dns_list` | `false` | Deploy optional `ext`-only `simply_dns_list` aggregator (`127.0.0.1:3006 -> ext:3005`, file bootstrap). |
+| `dns_list_database_url` | `""` | Database override for `simply_dns_list` (empty defaults to local SQLite on `/app/data` keeping container `ext`-only). |
+| `dns_list_trusted_proxies` | `""` | Comma-separated proxy IPs/CIDRs/hostnames (`TRUSTED_PROXIES`) for `simply_dns_list`. |
+| `dns_list_audit_log_retention_days` | `90` | Days to retain `simply_dns_list` audit logs (`AUDIT_LOG_RETENTION_DAYS`). |
+| `dns_list_sync_log_retention_days` | `30` | Days to retain `simply_dns_list` sync logs (`SYNC_LOG_RETENTION_DAYS`). |
+| `dns_list_export_dir` | `""` | Optional atomic filesystem export directory (`EXPORT_DIR`) inside `simply_dns_list`. |
 | `configure_vault_whitelist` | `""` | Configure Vault whitelist group, `Whitelist Allow`/`Revoke` webhooks & exporter feed (`""` defaults to `deploy_simply_white_list`). |
 | `vault_whitelist_group_name` | `"Main_Whitelist"` | Vault group (`group_type: "whitelist"`) synchronized with `simply_white_list` & `firewall.launch.allow.ip`. |
 | `firewall_whitelist_ipset_name` | `"special_guest"` | Target ipset base (`special_guest` for country-open access in `firewall.rules.special`, or `good_ip` for admin bypass). |
@@ -249,7 +260,7 @@ ansible-playbook playbooks/05_vault_integration.yml
 | `docker_net_ext_ipv4_subnet` | `"10.124.0.0/16"` | IPv4 subnet for the external bridge network. |
 | `docker_pin_container_ips` | `true` | Pin static IPv4/IPv6 addresses (`docker_container_ips`) inside `docker-compose.yml`. |
 | `docker_pin_container_ipv6` | `true` | Pin static `ipv6_address` alongside `ipv4_address` (requires IPv6 IPAM on bridges). |
-| `docker_container_ips` | `.250.10..18` / `:fa10..fa18` | Per-container static IPs on `isolate` (all) and `ext` (opt/sync only). |
+| `docker_container_ips` | `.250.10..19` / `:fa10..fa19` | Per-container static IPs on `isolate` (`fw`/`hook`/`vault`/`sync`/`exp`/`wl`) and `ext` (`sync`/`dns_list`/opt). |
 | `blocklist_update_schedule` | `"*-*-* 03:00:00"` | Systemd OnCalendar schedule for blocklist updates. |
 | `daily_reload_schedule` | `"*-*-* 04:00:00"` | Systemd OnCalendar schedule for daily full firewall reload. |
 | `container_update_schedule` | `"Mon *-*-* 05:00:00"` | Systemd OnCalendar schedule for weekly container upgrades. |
