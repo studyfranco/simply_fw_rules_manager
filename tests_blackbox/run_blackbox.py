@@ -428,7 +428,7 @@ def resolve_binary(build: bool) -> Path:
         return p
     if build or not DEFAULT_BIN.is_file():
         subprocess.run(
-            ["cargo", "build", "--locked", "--bin", "simply_fw_rules_manager"],
+            ["cargo", "build", "--bin", "simply_fw_rules_manager"],
             cwd=str(REPO_ROOT),
             check=True,
         )

@@ -11,3 +11,4 @@ __pycache__/
 *.pyc
 ansible/inventory/hosts.ini
 ansible/*.retry
+Cargo.lock
