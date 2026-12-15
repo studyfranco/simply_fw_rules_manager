@@ -313,7 +313,7 @@ python3 tests_blackbox/run_blackbox.py
 ---
 
 ## Last Update
-
+2026-12-15
 - Migrated durable project documentation into indexed `docs/` (`docs/INDEX.md`, `docs/specs/`, `docs/contracts/`, `docs/architecture/`) keeping only `README.md` and `AGENT.MD` at root.
 - Added STDD v1.3.0 executable specifications (`docs/specs/FEATURES.md`), `docs/contracts/UI_CONTRACT.md`, strict black-box test suite (`tests_blackbox/`), `scripts/verify_req_traceability.sh`, and 4-stage CI workflow (`.github/workflows/ci.yml`).
 - Added `simply_dns_list` (`ext`-only, `127.0.0.1:3006 -> ext:3005`, file-based Master bootstrap extraction) and completed `simply_white_list` runtime environment parity in the `ansible/` ecosystem suite.
