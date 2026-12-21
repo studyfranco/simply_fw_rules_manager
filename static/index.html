@@ -9,7 +9,7 @@
 </head>
 <body>
 
-  <div id="toast-container" class="toast-container"></div>
+  <div id="toast-container" class="toast-container" role="status" aria-live="polite" aria-atomic="false"></div>
 
   <!-- ═══════════════════════════════════════ -->
   <!-- Login                                    -->
@@ -46,7 +46,7 @@
         </div>
         <button type="submit" class="btn btn-primary">Unlock Dashboard</button>
       </form>
-      <div id="login-error" class="message error hidden"></div>
+      <div id="login-error" class="message error hidden" role="alert" aria-live="assertive"></div>
     </div>
   </section>
 
@@ -105,12 +105,12 @@
           </div>
           <p class="subtitle mb-4">Recent mutating firewall actions across the system. Master keys only.</p>
           <div class="filters mb-4">
-            <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Filter by action...">
-            <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Filter by client IP...">
-            <input type="text" id="audit-key-filter" class="input-field" placeholder="Filter by API key (name or prefix)...">
-            <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)">
-            <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)">
-            <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter in a filter field)">🔍</button>
+            <input type="text" id="audit-action-filter" class="input-field font-mono" list="audit-action-options" placeholder="Filter by action..." aria-label="Filter by action">
+            <input type="text" id="audit-ip-filter" class="input-field font-mono" placeholder="Filter by client IP..." aria-label="Filter by client IP">
+            <input type="text" id="audit-key-filter" class="input-field" placeholder="Filter by API key (name or prefix)..." aria-label="Filter by API key">
+            <input type="datetime-local" id="audit-since-filter" class="input-field" title="Since (inclusive)" aria-label="Since (inclusive)">
+            <input type="datetime-local" id="audit-until-filter" class="input-field" title="Until (inclusive)" aria-label="Until (inclusive)">
+            <button type="button" id="audit-search-btn" class="btn btn-icon" title="Search (or press Enter in a filter field)" aria-label="Search audit logs">🔍</button>
             <button type="button" id="audit-clear-btn" class="btn btn-secondary btn-sm">Clear</button>
           </div>
           <div class="table-container table-scroll">
@@ -141,28 +141,30 @@
   </div>
 
   <datalist id="audit-action-options">
-    <option value="KEY_CREATE"></option>
-    <option value="KEY_UPDATE"></option>
-    <option value="KEY_DELETE"></option>
-    <option value="KEY_ROTATE"></option>
-    <option value="KEY_SECRET_ROTATE"></option>
-    <option value="SETTINGS_UPDATE"></option>
-    <option value="ZONE_RULE_CREATE"></option>
-    <option value="ZONE_RULE_UPDATE"></option>
-    <option value="ZONE_RULE_DELETE"></option>
-    <option value="DOCKER_RULE_CREATE"></option>
-    <option value="DOCKER_RULE_UPDATE"></option>
-    <option value="DOCKER_RULE_DELETE"></option>
-    <option value="SPECIAL_RULE_CREATE"></option>
-    <option value="SPECIAL_RULE_UPDATE"></option>
-    <option value="SPECIAL_RULE_DELETE"></option>
-    <option value="BLOCKLIST_CREATE"></option>
-    <option value="BLOCKLIST_UPDATE"></option>
-    <option value="BLOCKLIST_DELETE"></option>
-    <option value="BLOCKLIST_REFETCH"></option>
-    <option value="FIREWALL_GENERATE"></option>
-    <option value="FIREWALL_RELOAD"></option>
-    <option value="FIREWALL_GENERATE_AND_RELOAD"></option>
+    <option value="CREATE_KEY"></option>
+    <option value="UPDATE_KEY"></option>
+    <option value="DELETE_KEY"></option>
+    <option value="ROTATE_KEY"></option>
+    <option value="ROTATE_SECRET"></option>
+    <option value="UPDATE_SETTINGS"></option>
+    <option value="CREATE_ZONE_RULE"></option>
+    <option value="UPDATE_ZONE_RULE"></option>
+    <option value="DELETE_ZONE_RULE"></option>
+    <option value="CREATE_DOCKER_RULE"></option>
+    <option value="UPDATE_DOCKER_RULE"></option>
+    <option value="DELETE_DOCKER_RULE"></option>
+    <option value="VALIDATE_SPECIAL_RULES"></option>
+    <option value="REJECT_SPECIAL_RULES"></option>
+    <option value="UPDATE_SPECIAL_RULES"></option>
+    <option value="CREATE_BLOCKLIST"></option>
+    <option value="UPDATE_BLOCKLIST"></option>
+    <option value="DELETE_BLOCKLIST"></option>
+    <option value="TEST_BLOCKLIST"></option>
+    <option value="IMPORT_EXAMPLE"></option>
+    <option value="GENERATE_FILES"></option>
+    <option value="RELOAD_FIREWALL"></option>
+    <option value="GENERATE_AND_RELOAD"></option>
+    <option value="UPDATE_CONTAINERS_HOOK"></option>
   </datalist>
 
   <div id="zone-rule-modal" class="modal-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="zone-rule-modal-title">
@@ -239,17 +241,17 @@
     <div class="modal-card card">
       <h3 id="secret-reveal-title">API Key Created</h3>
       <div class="key-reveal" id="secret-reveal-box">
-        <div id="secret-reveal-key-row">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <p class="key-reveal-label" style="margin:0;">API Key (Save this now — shown only once):</p>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-secret-key" style="padding:0.2rem 0.5rem;font-size:0.75rem;">Copy</button>
+        <div id="secret-reveal-key-row" class="key-reveal-row">
+          <div class="key-reveal-header">
+            <p class="key-reveal-label">API Key (Save this now — shown only once):</p>
+            <button type="button" class="btn btn-secondary btn-sm btn-copy-xs" id="btn-copy-secret-key">Copy</button>
           </div>
           <code id="secret-reveal-key-val" class="key-reveal-value"></code>
         </div>
-        <div id="secret-reveal-secret-row" style="margin-top:0.75rem;">
-          <div style="display:flex;justify-content:space-between;align-items:center;">
-            <p class="key-reveal-label" style="margin:0;">Signing Secret (For HMAC-SHA256 — shown only once):</p>
-            <button type="button" class="btn btn-secondary btn-sm" id="btn-copy-secret-val" style="padding:0.2rem 0.5rem;font-size:0.75rem;">Copy</button>
+        <div id="secret-reveal-secret-row" class="key-reveal-row">
+          <div class="key-reveal-header">
+            <p class="key-reveal-label">Signing Secret (For HMAC-SHA256 — shown only once):</p>
+            <button type="button" class="btn btn-secondary btn-sm btn-copy-xs" id="btn-copy-secret-val">Copy</button>
           </div>
           <code id="secret-reveal-secret-val" class="key-reveal-value"></code>
         </div>

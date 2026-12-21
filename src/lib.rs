@@ -122,6 +122,33 @@ fn build_api_routes(state: AppState) -> Router<AppState> {
         ))
 }
 
+async fn security_headers_middleware(
+    req: axum::http::Request<axum::body::Body>,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let mut res = next.run(req).await;
+    let headers = res.headers_mut();
+    headers.insert(
+        axum::http::header::X_CONTENT_TYPE_OPTIONS,
+        axum::http::HeaderValue::from_static("nosniff"),
+    );
+    headers.insert(
+        axum::http::header::X_FRAME_OPTIONS,
+        axum::http::HeaderValue::from_static("DENY"),
+    );
+    headers.insert(
+        axum::http::header::REFERRER_POLICY,
+        axum::http::HeaderValue::from_static("no-referrer"),
+    );
+    headers.insert(
+        axum::http::header::CONTENT_SECURITY_POLICY,
+        axum::http::HeaderValue::from_static(
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'",
+        ),
+    );
+    res
+}
+
 /// Assembles the full Axum router with `CANONICAL_V1` authentication middleware and static asset serving.
 pub fn create_app(state: AppState) -> Router {
     let api_routes = build_api_routes(state.clone());
@@ -133,6 +160,7 @@ pub fn create_app(state: AppState) -> Router {
         .route("/readyz", get(api::readiness_check))
         .nest("/api", api_routes)
         .fallback_service(ServeDir::new("static"))
+        .layer(axum::middleware::from_fn(security_headers_middleware))
         .layer(DefaultBodyLimit::max(config::max_body_bytes()))
         .layer(TraceLayer::new_for_http())
         .with_state(state)

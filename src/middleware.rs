@@ -82,18 +82,19 @@ pub async fn auth_middleware(
         tracing::error!("Request missing ConnectInfo<SocketAddr>; failing closed");
         return Err(AppError::Internal);
     };
-    let headers = req.headers().clone();
     let trusted_nets = state.trusted_proxies.resolved().await;
-    let client_ip = crate::config::resolve_client_ip(addr.ip(), &headers, &trusted_nets);
+    let client_ip = crate::config::resolve_client_ip(addr.ip(), req.headers(), &trusted_nets);
 
-    let timestamp = validate_timestamp(&headers)?;
+    let timestamp = validate_timestamp(req.headers())?;
 
-    let provided_key = extract_api_key(&headers)
+    let provided_key = extract_api_key(req.headers())
+        .map(str::to_owned)
         .ok_or_else(|| AppError::Unauthorized("Missing X-API-Key header".to_owned()))?;
 
-    let provided_signature = headers
+    let provided_signature = req
+        .headers()
         .get("X-Signature-256")
-        .or_else(|| headers.get("X-Signature"))
+        .or_else(|| req.headers().get("X-Signature"))
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
         .ok_or_else(|| AppError::Unauthorized("Missing X-Signature-256 header".to_owned()))?;
@@ -158,22 +159,7 @@ pub async fn auth_middleware(
         ));
     }
 
-    let bound_ips_raw = key_record.bound_ips.as_deref().unwrap_or("");
-    let networks: Vec<IpNet> = bound_ips_raw
-        .split(',')
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .map(|s| {
-            s.parse::<IpNet>().or_else(|_| {
-                s.parse::<IpAddr>()
-                    .map(|ip| IpNet::from(crate::config::normalize_ip(ip)))
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|_| AppError::Internal)?;
-    if !networks.is_empty() && !networks.iter().any(|net| net.contains(&client_ip)) {
-        return Err(AppError::Forbidden("Client IP not allowed".to_owned()));
-    }
+    check_bound_ips(key_record.bound_ips.as_deref().unwrap_or(""), client_ip)?;
 
     state.master_pin.authenticate(&mut key_record);
 
@@ -187,4 +173,31 @@ pub async fn auth_middleware(
         state.replay.unrecord(key_id, &digest);
     }
     Ok(res)
+}
+
+fn check_bound_ips(bound_ips_raw: &str, client_ip: IpAddr) -> Result<(), AppError> {
+    let mut has_bound_ips = false;
+    let mut ip_allowed = false;
+    for entry in bound_ips_raw
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+    {
+        has_bound_ips = true;
+        let allowed_net = entry
+            .parse::<IpNet>()
+            .or_else(|_| {
+                entry
+                    .parse::<IpAddr>()
+                    .map(|ip| IpNet::from(crate::config::normalize_ip(ip)))
+            })
+            .map_err(|_| AppError::Internal)?;
+        if allowed_net.contains(&client_ip) {
+            ip_allowed = true;
+        }
+    }
+    if has_bound_ips && !ip_allowed {
+        return Err(AppError::Forbidden("Client IP not allowed".to_owned()));
+    }
+    Ok(())
 }

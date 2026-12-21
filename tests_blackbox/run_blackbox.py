@@ -12,6 +12,7 @@ import hashlib
 import hmac
 import http.server
 import json
+import logging
 import os
 import re
 import shutil
@@ -31,6 +32,8 @@ from typing import Any, Callable
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 DEFAULT_BIN = REPO_ROOT / "target" / "debug" / "simply_fw_rules_manager"
+_LOGGER = logging.getLogger(__name__)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 def load_active_reqs() -> list[str]:
@@ -65,6 +68,7 @@ class SyntheticMockServer:
         self._lock = threading.Lock()
         self._routes: dict[str, dict[str, Any]] = {}
         self.requests_log: list[dict[str, Any]] = []
+        self.write_errors: list[str] = []
         parent = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -113,8 +117,15 @@ class SyntheticMockServer:
                 if body:
                     try:
                         self.wfile.write(body)
-                    except (BrokenPipeError, ConnectionResetError):
-                        pass
+                    except (BrokenPipeError, ConnectionResetError) as exc:
+                        with parent._lock:
+                            parent.write_errors.append(f"{method} {self.path}: {exc}")
+                        _LOGGER.debug(
+                            "Mock server client disconnected during %s %s: %s",
+                            method,
+                            self.path,
+                            exc,
+                        )
 
             def do_GET(self) -> None:
                 self._handle("GET")
@@ -172,11 +183,14 @@ class SyntheticMockServer:
 class CanonicalClient:
     """CANONICAL_V1 HMAC-SHA256 HTTP client using urllib.request."""
 
+    _cursor_lock = threading.Lock()
+    _shared_ts_cursors: dict[tuple[str, str], int] = {}
+
     def __init__(self, base_url: str, api_key: str, signing_secret: str) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.signing_secret = signing_secret
-        self._ts_cursor = int(time.time()) - 100
+        self._opener = _LOCAL_OPENER
 
     def sign_headers(
         self,
@@ -187,8 +201,13 @@ class CanonicalClient:
         timestamp: str | None = None,
     ) -> dict[str, str]:
         if timestamp is None:
-            self._ts_cursor += 1
-            ts = str(self._ts_cursor)
+            key = (self.base_url, self.api_key)
+            floor_ts = int(time.time()) - 200
+            with CanonicalClient._cursor_lock:
+                prev = CanonicalClient._shared_ts_cursors.get(key, floor_ts)
+                next_ts = max(prev + 1, floor_ts)
+                CanonicalClient._shared_ts_cursors[key] = next_ts
+            ts = str(next_ts)
         else:
             ts = timestamp
         msg = f"{method.upper()}\n{target_uri}\n{ts}\n".encode("utf-8") + raw_body
@@ -238,7 +257,7 @@ class CanonicalClient:
             headers=headers,
         )
         try:
-            with urllib.request.urlopen(req, timeout=20) as resp:
+            with self._opener.open(req, timeout=20) as resp:
                 return resp.status, {k.lower(): v for k, v in resp.headers.items()}, resp.read()
         except urllib.error.HTTPError as err:
             return err.code, {k.lower(): v for k, v in err.headers.items()}, err.read()
@@ -273,6 +292,8 @@ class DaemonInstance:
         mock_server_url: str | None = None,
         extra_env: dict[str, str] | None = None,
         encryption_key: str | None = None,
+        master_api_key: str | None = None,
+        master_signing_secret: str | None = None,
     ) -> None:
         self.bin_path = bin_path
         self._owns_workdir = workdir is None
@@ -281,14 +302,17 @@ class DaemonInstance:
         self.output_dir = self.workdir / "etc_firewall"
         self.output_dir.mkdir(parents=True, exist_ok=True)
         self.encryption_key = encryption_key or hashlib.sha256(b"blackbox-fw-key").hexdigest()
-        self.master_api_key = hashlib.sha256(b"blackbox-fw-master-key").hexdigest()
-        self.master_signing_secret = hashlib.sha256(b"blackbox-fw-master-sec").hexdigest()
+        self.master_api_key = master_api_key or hashlib.sha256(b"blackbox-fw-master-key").hexdigest()
+        self.master_signing_secret = (
+            master_signing_secret or hashlib.sha256(b"blackbox-fw-master-sec").hexdigest()
+        )
         self.mock_server_url = mock_server_url or "http://127.0.0.1:9"
         self.extra_env = extra_env or {}
         self.proc: subprocess.Popen[str] | None = None
         self.port: int | None = None
         self.base_url: str = ""
         self.logs: list[str] = []
+        self._client: CanonicalClient | None = None
 
     def start(self, wait_ready: bool = True) -> None:
         with socket.socket(socket.AF_INET, socket.SOCK_STREAM) as s:
@@ -346,18 +370,29 @@ class DaemonInstance:
 
         if wait_ready:
             ready_deadline = time.monotonic() + 10.0
+            last_ready_err: Exception | None = None
             while time.monotonic() < ready_deadline:
+                if self.proc.poll() is not None:
+                    raise RuntimeError(
+                        f"Daemon exited before becoming ready ({self.proc.returncode}):\n"
+                        + "".join(self.logs)
+                    )
                 try:
-                    with urllib.request.urlopen(f"{self.base_url}/ready", timeout=2) as resp:
+                    with _LOCAL_OPENER.open(f"{self.base_url}/ready", timeout=2) as resp:
                         if resp.status == 200:
                             break
-                except Exception:
+                except Exception as exc:
+                    last_ready_err = exc
                     time.sleep(0.05)
             else:
-                raise RuntimeError("Daemon /ready did not return 200")
+                raise RuntimeError(f"Daemon /ready did not return 200: {last_ready_err}")
 
     def client(self) -> CanonicalClient:
-        return CanonicalClient(self.base_url, self.master_api_key, self.master_signing_secret)
+        if self._client is None or self._client.base_url != self.base_url:
+            self._client = CanonicalClient(
+                self.base_url, self.master_api_key, self.master_signing_secret
+            )
+        return self._client
 
     def stop(self, cleanup: bool = True) -> None:
         if self.proc is not None:
@@ -448,8 +483,8 @@ def configure_default_mocks(mock: SyntheticMockServer) -> None:
                 "NetworkSettings": {
                     "Networks": {
                         "ext": {
-                            "IPAddress": "10.124.250.19",
-                            "GlobalIPv6Address": "fd10:1993:1000:1199::1:fa19",
+                            "IPAddress": "203.0.113.19",
+                            "GlobalIPv6Address": "2001:db8:2::19",
                         }
                     }
                 },
@@ -461,7 +496,7 @@ def configure_default_mocks(mock: SyntheticMockServer) -> None:
                 "State": "exited",
                 "Status": "Exited (0) 2 hours ago",
                 "NetworkSettings": {
-                    "Networks": {"isolate": {"IPAddress": "10.123.250.99", "GlobalIPv6Address": ""}}
+                    "Networks": {"isolate": {"IPAddress": "198.51.100.99", "GlobalIPv6Address": ""}}
                 },
                 "Ports": [],
             },
@@ -474,13 +509,13 @@ def configure_default_mocks(mock: SyntheticMockServer) -> None:
                 "Name": "isolate",
                 "Id": "net-isolate",
                 "Driver": "bridge",
-                "IPAM": {"Config": [{"Subnet": "10.123.0.0/16"}]},
+                "IPAM": {"Config": [{"Subnet": "198.51.100.0/24"}]},
             },
             {
                 "Name": "ext",
                 "Id": "net-ext",
                 "Driver": "bridge",
-                "IPAM": {"Config": [{"Subnet": "10.124.0.0/16"}]},
+                "IPAM": {"Config": [{"Subnet": "203.0.113.0/24"}]},
             },
         ],
     )
@@ -504,9 +539,10 @@ def main(argv: list[str] | None = None) -> int:
     sys.modules.setdefault("run_blackbox", sys.modules[__name__])
     bin_path = resolve_binary(args.build)
     mock = SyntheticMockServer()
-    configure_default_mocks(mock)
-    daemon = DaemonInstance(bin_path, mock_server_url=mock.url())
+    daemon: DaemonInstance | None = None
     try:
+        configure_default_mocks(mock)
+        daemon = DaemonInstance(bin_path, mock_server_url=mock.url())
         daemon.start(wait_ready=True)
         CTX["bin_path"] = bin_path
         CTX["daemon"] = daemon
@@ -534,7 +570,8 @@ def main(argv: list[str] | None = None) -> int:
         result = BlackboxTestResult()
         suite.run(result)
     finally:
-        daemon.stop(cleanup=True)
+        if daemon is not None:
+            daemon.stop(cleanup=True)
         mock.close()
 
     passed = sum(1 for r in result.records if r["status"] == "PASS")

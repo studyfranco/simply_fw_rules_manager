@@ -128,24 +128,30 @@ pub async fn ensure_master_key(
         return Ok(existing.id);
     }
 
-    let raw_key = if let Some(val) =
+    let (raw_key, key_generated) = if let Some(val) =
         crate::config::get_secret_or_env(crate::config::INITIAL_MASTER_KEY_ENV)
     {
-        validate_hex_64(crate::config::INITIAL_MASTER_KEY_ENV, &val)?
+        (
+            validate_hex_64(crate::config::INITIAL_MASTER_KEY_ENV, &val)?,
+            false,
+        )
     } else if let Some(val) = crate::config::get_secret_or_env("MASTER_API_KEY") {
-        validate_hex_64("MASTER_API_KEY", &val)?
+        (validate_hex_64("MASTER_API_KEY", &val)?, false)
     } else {
-        generate_signing_secret()
+        (generate_signing_secret(), true)
     };
 
-    let raw_secret = if let Some(val) =
+    let (raw_secret, secret_generated) = if let Some(val) =
         crate::config::get_secret_or_env(crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV)
     {
-        validate_hex_64(crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV, &val)?
+        (
+            validate_hex_64(crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV, &val)?,
+            false,
+        )
     } else if let Some(val) = crate::config::get_secret_or_env("MASTER_SIGNING_SECRET") {
-        validate_hex_64("MASTER_SIGNING_SECRET", &val)?
+        (validate_hex_64("MASTER_SIGNING_SECRET", &val)?, false)
     } else {
-        generate_signing_secret()
+        (generate_signing_secret(), true)
     };
 
     let mut hasher = Sha256::new();
@@ -163,7 +169,7 @@ pub async fn ensure_master_key(
         name: Set("Master Key".to_owned()),
         key_hash: Set(key_hash),
         signing_secret: Set(Some(sealed_secret)),
-        prefix: Set(prefix),
+        prefix: Set(prefix.clone()),
         is_master: Set(true),
         can_manage_keys: Set(api_key::ScopeAccess::Granted),
         can_manage_settings: Set(api_key::ScopeAccess::Granted),
@@ -177,25 +183,42 @@ pub async fn ensure_master_key(
     };
     model.insert(db).await?;
 
-    let border = "═".repeat(BANNER_WIDTH);
-    let bound_ip = "ALL (Unrestricted)";
-    let rows = [
-        format!("X-API-Key      : {raw_key}"),
-        format!("Signing secret : {raw_secret}"),
-        format!("Bound IPs      : {bound_ip}"),
-        String::new(),
-        "Both values are needed to sign requests (X-Timestamp + X-Signature-256).".to_owned(),
-        "They will NOT be shown again — store them securely!".to_owned(),
-    ];
-    let mut body = String::new();
-    for row in rows {
-        let _ = writeln!(body, "║ {row:<BANNER_WIDTH$} ║");
-    }
+    if key_generated || secret_generated {
+        let border = "═".repeat(BANNER_WIDTH);
+        let bound_ip = "ALL (Unrestricted)";
+        let display_key = if key_generated {
+            raw_key
+        } else {
+            format!("{prefix}... [operator-supplied]")
+        };
+        let display_secret = if secret_generated {
+            raw_secret
+        } else {
+            "[operator-supplied]".to_owned()
+        };
+        let rows = [
+            format!("X-API-Key      : {display_key}"),
+            format!("Signing secret : {display_secret}"),
+            format!("Bound IPs      : {bound_ip}"),
+            String::new(),
+            "Both values are needed to sign requests (X-Timestamp + X-Signature-256).".to_owned(),
+            "They will NOT be shown again — store them securely!".to_owned(),
+        ];
+        let mut body = String::new();
+        for row in rows {
+            let _ = writeln!(body, "║ {row:<BANNER_WIDTH$} ║");
+        }
 
-    tracing::info!(
-        "\n╔{border}╗\n║ {:<BANNER_WIDTH$} ║\n╠{border}╣\n{body}╚{border}╝",
-        "BOOTSTRAP: Master API Key Generated"
-    );
+        tracing::info!(
+            "\n╔{border}╗\n║ {:<BANNER_WIDTH$} ║\n╠{border}╣\n{body}╚{border}╝",
+            "BOOTSTRAP: Master API Key Generated"
+        );
+    } else {
+        tracing::info!(
+            prefix = %prefix,
+            "BOOTSTRAP: Master API Key seeded from operator-supplied credentials"
+        );
+    }
 
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

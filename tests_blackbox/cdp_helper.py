@@ -14,6 +14,7 @@ from __future__ import annotations
 import base64
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
@@ -27,6 +28,8 @@ from typing import Any
 
 
 _WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+_LOGGER = logging.getLogger(__name__)
+_LOCAL_OPENER = urllib.request.build_opener(urllib.request.ProxyHandler({}))
 
 
 class CDPError(RuntimeError):
@@ -149,8 +152,8 @@ class WebSocketClient:
     def close(self) -> None:
         try:
             self._sock.close()
-        except OSError:
-            pass
+        except OSError as exc:
+            _LOGGER.warning("Ignoring WebSocket close error: %s", exc)
 
 
 class CDPPage:
@@ -275,11 +278,14 @@ class HeadlessChromium:
             self.chromium_bin,
             "--headless",
             "--disable-gpu",
+            "--disable-dev-shm-usage",
+            "--no-proxy-server",
             "--remote-debugging-port=0",
             f"--user-data-dir={self.user_data_dir}",
             "--no-first-run",
             "--no-default-browser-check",
             "--disable-background-networking",
+            "--password-store=basic",
             "about:blank",
         ]
         if os.environ.get("CHROMIUM_NO_SANDBOX") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
@@ -307,7 +313,7 @@ class HeadlessChromium:
         if self.debug_port is None:
             raise RuntimeError("Timed out waiting for Chromium DevTools port")
 
-        with urllib.request.urlopen(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
+        with _LOCAL_OPENER.open(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
             targets = json.loads(resp.read().decode("utf-8"))
         page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
         if not page_targets:
@@ -329,4 +335,9 @@ class HeadlessChromium:
             except subprocess.TimeoutExpired:
                 self.proc.kill()
                 self.proc.wait(timeout=5)
+            if self.proc.stdout is not None:
+                try:
+                    self.proc.stdout.close()
+                except OSError as exc:
+                    _LOGGER.warning("Ignoring Chromium stdout close error: %s", exc)
         shutil.rmtree(self.user_data_dir, ignore_errors=True)

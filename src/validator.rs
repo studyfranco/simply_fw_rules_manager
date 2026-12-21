@@ -9,9 +9,26 @@
 use std::collections::HashSet;
 use std::path::Path;
 use std::process::Command;
+use std::sync::LazyLock;
 
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+
+static ASSIGN_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(
+        r"(?:^|\s|;)(?:local\s+|declare\s+(?:-[a-zA-Z]+\s+)?|export\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\+=)",
+    )
+    .ok()
+});
+static DECLARE_BARE_RE: LazyLock<Option<Regex>> = LazyLock::new(|| {
+    Regex::new(r"(?:^|\s)(?:local|declare(?:\s+-[a-zA-Z]+)?)\s+([A-Za-z_][A-Za-z0-9_]*)").ok()
+});
+static FOR_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"(?:^|\s|;)for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b").ok());
+static READ_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\bread\b[^;\n]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*$").ok());
+static VAR_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?").ok());
 
 /// Documentation entry for a helper function parsed from `firewall.tools`.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -214,42 +231,33 @@ pub fn collect_known_variables(tools_path: &Path) -> HashSet<String> {
 }
 
 fn extract_defined_variables_from_script(script: &str, out: &mut HashSet<String>) {
-    let assign_re = Regex::new(
-        r"(?:^|\s|;)(?:local\s+|declare\s+(?:-[a-zA-Z]+\s+)?|export\s+|readonly\s+)?([A-Za-z_][A-Za-z0-9_]*)\s*(?:=|\+=)",
-    )
-    .ok();
-    let declare_bare_re =
-        Regex::new(r"(?:^|\s)(?:local|declare(?:\s+-[a-zA-Z]+)?)\s+([A-Za-z_][A-Za-z0-9_]*)").ok();
-    let for_re = Regex::new(r"(?:^|\s|;)for\s+([A-Za-z_][A-Za-z0-9_]*)\s+in\b").ok();
-    let read_re = Regex::new(r"\bread\b[^;\n]*\s+([A-Za-z_][A-Za-z0-9_]*)\s*$").ok();
-
     for raw_line in script.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
             continue;
         }
-        if let Some(re) = &assign_re {
+        if let Some(re) = ASSIGN_RE.as_ref() {
             for cap in re.captures_iter(line) {
                 if let Some(m) = cap.get(1) {
                     out.insert(m.as_str().to_owned());
                 }
             }
         }
-        if let Some(re) = &declare_bare_re {
+        if let Some(re) = DECLARE_BARE_RE.as_ref() {
             for cap in re.captures_iter(line) {
                 if let Some(m) = cap.get(1) {
                     out.insert(m.as_str().to_owned());
                 }
             }
         }
-        if let Some(re) = &for_re {
+        if let Some(re) = FOR_RE.as_ref() {
             for cap in re.captures_iter(line) {
                 if let Some(m) = cap.get(1) {
                     out.insert(m.as_str().to_owned());
                 }
             }
         }
-        if let Some(re) = &read_re
+        if let Some(re) = READ_RE.as_ref()
             && let Some(cap) = re.captures(line)
             && let Some(m) = cap.get(1)
         {
@@ -355,7 +363,7 @@ fn check_variable_references(
     known: &HashSet<String>,
 ) -> Vec<UndefinedVariableIssue> {
     let mut issues = Vec::new();
-    let Ok(var_re) = Regex::new(r"\$\{?([A-Za-z_][A-Za-z0-9_]*)\}?") else {
+    let Some(var_re) = VAR_RE.as_ref() else {
         return issues;
     };
 

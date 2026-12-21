@@ -55,7 +55,7 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 - `POST /api/firewall/blocklists` — Add a new `(name, url)` blocklist entry.
 - `PUT /api/firewall/blocklists/{id}` — Update a blocklist entry.
 - `DELETE /api/firewall/blocklists/{id}` — Delete a blocklist entry.
-- `POST /api/firewall/blocklists/{id}/test` — Perform a live HTTP GET against the feed URL and verify that the response is a valid plaintext list of IPv4/IPv6/CIDR addresses.
+- `POST /api/firewall/blocklists/{id}/test` — Perform a live HTTP GET against the feed URL and verify that the response is a valid plaintext list of IPv4/IPv6/CIDR addresses. Enforces an 8 MiB response size cap (failing closed with `502 Bad Gateway` on oversized `Content-Length` or streamed body).
 
 ---
 
@@ -66,3 +66,8 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 - `POST /api/firewall/reload` — Trigger the configured `simply_hook_executor` reload hook via signed `CANONICAL_V1` request.
 - `POST /api/firewall/generate-and-reload` — Atomically generate the 3 files and immediately trigger `simply_hook_executor` reload.
 - `POST /api/firewall/update-containers` — Trigger the configured `simply_hook_executor` container update hook.
+
+---
+
+## 9. System Settings (`/api/system/settings`, `/api/settings`)
+- `GET /api/system/settings` (and alias `GET /api/settings`) — Master-only introspection (`403 Forbidden` for non-Master keys) returning `database_backend` (`"sqlite"`, `"postgres"`, or `"mysql"`), effective `output_dir`, credential-redacted `hook_executor_url`, `trusted_proxies`, `encryption_enabled`, and entity counters (`zone_rules_count`, `docker_rules_count`, `blocklists_count`, `special_rules_count`, `api_key_count`, `audit_log_count`).

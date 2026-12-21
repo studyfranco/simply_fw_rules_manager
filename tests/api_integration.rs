@@ -974,3 +974,226 @@ async fn audit_bounds_and_sorting_accept_legacy_sqlite_timestamps() {
         std::collections::BTreeSet::from(["current", "legacy"])
     );
 }
+
+async fn create_and_expect_oversized_blocklist(app: &axum::Router, name: &str, url: &str) {
+    let payload = json!({
+        "name": name,
+        "url": url,
+        "enabled": true
+    });
+    let (st, entry) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "POST",
+                "/api/firewall/blocklists",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&payload),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let entry_id = entry["id"].as_str().unwrap();
+
+    let (st, err_body) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "POST",
+                &format!("/api/firewall/blocklists/{entry_id}/test"),
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_GATEWAY);
+    assert!(
+        err_body["error"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("exceeds maximum")
+    );
+}
+
+#[tokio::test]
+async fn blocklist_test_aborts_on_oversized_content_length_and_streamed_body() {
+    use simply_fw_rules_manager::api::blocklists::MAX_BLOCKLIST_BODY_BYTES;
+    use tokio::io::{AsyncReadExt, AsyncWriteExt};
+    use tokio::net::TcpListener;
+
+    let (app, _state) = setup_test_env().await;
+
+    // 1. Oversized Content-Length header rejected without reading body
+    let cl_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let cl_addr = cl_listener.local_addr().expect("local addr");
+    let oversized_len = MAX_BLOCKLIST_BODY_BYTES + 1;
+    let cl_server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = cl_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let headers = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: {oversized_len}\r\nConnection: close\r\n\r\n198.51.100.1\n"
+            );
+            let _ = sock.write_all(headers.as_bytes()).await;
+        }
+    });
+
+    create_and_expect_oversized_blocklist(
+        &app,
+        "oversized_cl_feed",
+        &format!("http://{cl_addr}/feed.txt"),
+    )
+    .await;
+    let _ = cl_server.await;
+
+    // 2. Chunked stream without Content-Length exceeding MAX_BLOCKLIST_BODY_BYTES aborts mid-stream
+    let chunk_listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+    let chunk_addr = chunk_listener.local_addr().expect("local addr");
+    let chunk_server = tokio::spawn(async move {
+        if let Ok((mut sock, _)) = chunk_listener.accept().await {
+            let mut req_buf = [0u8; 1024];
+            let _ = sock.read(&mut req_buf).await;
+            let header =
+                "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nTransfer-Encoding: chunked\r\n\r\n";
+            if sock.write_all(header.as_bytes()).await.is_err() {
+                return;
+            }
+            let payload_line = "198.51.100.1\n";
+            let repeated = payload_line.repeat(4096); // ~53 KiB per chunk
+            let chunk_frame = format!("{:x}\r\n{}\r\n", repeated.len(), repeated);
+            let mut sent = 0usize;
+            while sent <= MAX_BLOCKLIST_BODY_BYTES + 262_144 {
+                if sock.write_all(chunk_frame.as_bytes()).await.is_err() {
+                    break;
+                }
+                sent += repeated.len();
+            }
+            let _ = sock.write_all(b"0\r\n\r\n").await;
+        }
+    });
+
+    create_and_expect_oversized_blocklist(
+        &app,
+        "oversized_chunk_feed",
+        &format!("http://{chunk_addr}/stream.txt"),
+    )
+    .await;
+    let _ = chunk_server.await;
+}
+
+#[tokio::test]
+async fn system_settings_reports_backend_effective_config_and_redacts_hook_url() {
+    use sea_orm::EntityTrait;
+    use simply_fw_rules_manager::entities::fw_settings;
+
+    let (app, state) = setup_test_env().await;
+
+    // 1. Non-Master key with can_manage_settings is rejected with 403
+    let scoped_create = json!({
+        "name": "Scoped Settings Reader",
+        "can_manage_settings": true
+    });
+    let (st, scoped_body) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "POST",
+                "/api/keys",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&scoped_create),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+    let s_key = scoped_body["raw_key"].as_str().unwrap();
+    let s_sec = scoped_body["signing_secret"].as_str().unwrap();
+
+    for path in ["/api/system/settings", "/api/settings"] {
+        let (st, _) = response_json(
+            app.clone()
+                .oneshot(signed_request("GET", path, s_key, s_sec, None))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::FORBIDDEN);
+    }
+
+    // 2. Persisted fw_settings with userinfo credentials in hook_executor_url are reflected & redacted
+    let existing = fw_settings::Entity::find_by_id(1)
+        .one(&state.db)
+        .await
+        .unwrap()
+        .unwrap();
+    let mut active: fw_settings::ActiveModel = existing.into();
+    active.output_dir = Set("/opt/fw-effective".to_owned());
+    active.hook_executor_url = Set(Some(
+        "https://hookuser:supersecret@hook.example.test/hooks".to_owned(),
+    ));
+    active.update(&state.db).await.unwrap();
+
+    let (st, sys_body) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "GET",
+                "/api/system/settings",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(sys_body["database_backend"], "sqlite");
+    assert_eq!(sys_body["output_dir"], "/opt/fw-effective");
+    let hook_url = sys_body["hook_executor_url"].as_str().unwrap();
+    assert_eq!(hook_url, "https://***@hook.example.test/hooks");
+    assert!(!hook_url.contains("hookuser"));
+    assert!(!hook_url.contains("supersecret"));
+
+    // 3. Blank PUT resets output_dir and clears hook_executor_url to env/default
+    let (st, _) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "PUT",
+                "/api/firewall/settings",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&json!({
+                    "output_dir": "   ",
+                    "hook_executor_url": ""
+                })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, fallback_body) = response_json(
+        app.oneshot(signed_request(
+            "GET",
+            "/api/settings",
+            TEST_MASTER_KEY,
+            TEST_MASTER_SECRET,
+            None,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(fallback_body["database_backend"], "sqlite");
+    assert_eq!(
+        fallback_body["output_dir"],
+        simply_fw_rules_manager::api::system::default_output_dir()
+    );
+}

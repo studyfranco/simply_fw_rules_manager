@@ -426,3 +426,128 @@ class ApiBlackboxTests(unittest.TestCase):
             expected_status=200,
         )
         self.assertTrue(any(r["id"] == match["id"] for r in inclusive))
+
+    @req("REQ-015")
+    def test_system_settings_backend_effective_config_and_redaction(self) -> None:
+        master: CanonicalClient = CTX["daemon"].client()
+        initial = master.json("GET", "/api/firewall/settings", expected_status=200)
+        custom_out = Path(CTX["daemon"].workdir) / "custom_fw_out"
+        custom_out.mkdir(parents=True, exist_ok=True)
+
+        scoped = master.json(
+            "POST",
+            "/api/keys",
+            {"name": "bb-sys-non-master", "can_manage_settings": True},
+            expected_status=201,
+        )
+        scoped_client = CanonicalClient(
+            master.base_url, scoped["raw_key"], scoped["signing_secret"]
+        )
+        try:
+            for endpoint in ("/api/system/settings", "/api/settings"):
+                s_forbidden, _, _ = scoped_client.request("GET", endpoint)
+                self.assertEqual(s_forbidden, 403, f"expected 403 for non-master on {endpoint}")
+
+            master.json(
+                "PUT",
+                "/api/firewall/settings",
+                {
+                    "output_dir": str(custom_out),
+                    "hook_executor_url": "https://hook.example.test/hooks",
+                },
+                expected_status=200,
+            )
+
+            sys_info = master.json("GET", "/api/system/settings", expected_status=200)
+            sys_alias = master.json("GET", "/api/settings", expected_status=200)
+            self.assertEqual(sys_info.get("database_backend"), "sqlite")
+            self.assertEqual(sys_alias.get("database_backend"), "sqlite")
+            self.assertEqual(sys_info.get("output_dir"), str(custom_out))
+            self.assertEqual(sys_info.get("hook_executor_url"), "https://hook.example.test/hooks")
+
+            # Blank persisted settings must fall back cleanly to env/default values
+            # and redact any credentials present in HOOK_EXECUTOR_URL env.
+            master.json(
+                "PUT",
+                "/api/firewall/settings",
+                {
+                    "output_dir": "   ",
+                    "hook_executor_url": "",
+                },
+                expected_status=200,
+            )
+            fallback_info = master.json("GET", "/api/system/settings", expected_status=200)
+            self.assertEqual(fallback_info.get("output_dir"), str(CTX["daemon"].output_dir))
+
+            from run_blackbox import DaemonInstance
+
+            env_daemon = DaemonInstance(
+                CTX["bin_path"],
+                mock_server_url=CTX["mock"].url(),
+                extra_env={"HOOK_EXECUTOR_URL": "https://hookuser:s3cr3tpass@hook.example.test/hooks"},
+            )
+            env_daemon.start(wait_ready=True)
+            try:
+                env_sys = env_daemon.client().json("GET", "/api/system/settings", expected_status=200)
+                self.assertEqual(env_sys.get("database_backend"), "sqlite")
+                self.assertEqual(env_sys.get("output_dir"), str(env_daemon.output_dir))
+                redacted_hook = env_sys.get("hook_executor_url")
+                self.assertIsInstance(redacted_hook, str)
+                assert isinstance(redacted_hook, str)
+                self.assertIn("hook.example.test", redacted_hook)
+                self.assertIn("***@", redacted_hook)
+                self.assertNotIn("s3cr3tpass", redacted_hook)
+                self.assertNotIn("hookuser", redacted_hook)
+            finally:
+                env_daemon.stop(cleanup=True)
+        finally:
+            master.json(
+                "PUT",
+                "/api/firewall/settings",
+                {
+                    "output_dir": initial.get("output_dir") or str(CTX["daemon"].output_dir),
+                    "hook_executor_url": initial.get("hook_executor_url") or "",
+                },
+                expected_status=200,
+            )
+            master.json("DELETE", f"/api/keys/{scoped['id']}", expected_status=(200, 204))
+
+    @req("REQ-010")
+    def test_blocklist_test_endpoint_rbac_and_fail_closed(self) -> None:
+        master: CanonicalClient = CTX["daemon"].client()
+        created = master.json(
+            "POST",
+            "/api/firewall/blocklists",
+            {
+                "name": "bb_test_fail_closed",
+                "url": "https://exporter.example.test/feed/v1/tok/list.txt",
+                "enabled": True,
+                "sort_order": 77,
+            },
+            expected_status=201,
+        )
+        scoped = master.json(
+            "POST",
+            "/api/keys",
+            {"name": "bb-bl-no-perm", "can_manage_settings": True},
+            expected_status=201,
+        )
+        scoped_client = CanonicalClient(
+            master.base_url, scoped["raw_key"], scoped["signing_secret"]
+        )
+        try:
+            missing_uuid = "00000000-0000-0000-0000-000000000000"
+            for target in (
+                f"/api/firewall/blocklists/{created['id']}/test",
+                f"/api/firewall/blocklists/{missing_uuid}/test",
+            ):
+                s_forb, _, _ = scoped_client.request("POST", target, json_body={})
+                self.assertEqual(s_forb, 403)
+
+            s_test, _, _ = master.request(
+                "POST", f"/api/firewall/blocklists/{created['id']}/test", json_body={}
+            )
+            self.assertIn(s_test, (400, 422, 502, 504))
+        finally:
+            master.json("DELETE", f"/api/firewall/blocklists/{created['id']}", expected_status=(200, 204))
+            master.json("DELETE", f"/api/keys/{scoped['id']}", expected_status=(200, 204))

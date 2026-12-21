@@ -69,6 +69,18 @@ pub struct GenerateAndReloadResponse {
     pub hook_result: HookTriggerResult,
 }
 
+async fn load_settings_and_bundle(
+    state: &AppState,
+) -> Result<(fw_settings::Model, GeneratedFilesBundle), AppError> {
+    let settings = fw_settings::Entity::find_by_id(1)
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let snapshot = discover_docker(&state.http, &settings.docker_endpoint).await;
+    let bundle = build_files_bundle(&state.db, &snapshot).await?;
+    Ok((settings, bundle))
+}
+
 /// `GET /api/firewall/preview` — Render a live preview of `firewall.settings`,
 /// `firewall.rules.special`, and `firewall.get.list` filtered against live Docker container state.
 ///
@@ -79,12 +91,7 @@ pub async fn preview_generated_files(
     Extension(caller): Extension<api_key::Model>,
 ) -> Result<Json<GeneratedFilesBundle>, AppError> {
     ensure_can_preview(&caller)?;
-    let settings = fw_settings::Entity::find_by_id(1)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-    let snapshot = discover_docker(&state.http, &settings.docker_endpoint).await;
-    let bundle = build_files_bundle(&state.db, &snapshot).await?;
+    let (_, bundle) = load_settings_and_bundle(&state).await?;
     Ok(Json(bundle))
 }
 
@@ -147,14 +154,7 @@ pub async fn generate_files_on_disk(
     Extension(client_ip): Extension<ClientIp>,
 ) -> Result<Json<GenerateDiskResponse>, AppError> {
     ensure_can_deploy(&caller)?;
-
-    let settings = fw_settings::Entity::find_by_id(1)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let snapshot = discover_docker(&state.http, &settings.docker_endpoint).await;
-    let bundle = build_files_bundle(&state.db, &snapshot).await?;
+    let (_, bundle) = load_settings_and_bundle(&state).await?;
     let files_written = write_bundle_to_disk(&bundle)?;
 
     record_audit(
@@ -232,14 +232,7 @@ pub async fn generate_and_reload(
     Extension(client_ip): Extension<ClientIp>,
 ) -> Result<Json<GenerateAndReloadResponse>, AppError> {
     ensure_can_deploy(&caller)?;
-
-    let settings = fw_settings::Entity::find_by_id(1)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    let snapshot = discover_docker(&state.http, &settings.docker_endpoint).await;
-    let bundle = build_files_bundle(&state.db, &snapshot).await?;
+    let (settings, bundle) = load_settings_and_bundle(&state).await?;
     let files_written = write_bundle_to_disk(&bundle)?;
 
     let hook_result = trigger_hook(

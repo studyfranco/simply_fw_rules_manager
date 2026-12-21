@@ -81,6 +81,14 @@ jobs:
       - name: Build binary
         run: cargo build
 
+      - name: Run automated headless WebUI suite (test_ui_blackbox)
+        env:
+          CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}
+          CHROMIUM_NO_SANDBOX: "1"
+          PYTHONDONTWRITEBYTECODE: "1"
+          SIMPLY_FW_RULES_MANAGER_BIN: ${{ github.workspace }}/target/debug/simply_fw_rules_manager
+        run: PYTHONDONTWRITEBYTECODE=1 CHROMIUM_NO_SANDBOX=1 python3 -B tests_blackbox/run_blackbox.py -k test_ui_blackbox
+
       - name: Run black-box acceptance suite
         env:
           CHROMIUM_BIN: ${{ steps.chrome.outputs.chrome-path }}

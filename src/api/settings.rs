@@ -13,7 +13,8 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::api::audit::record_audit;
-use crate::docker::discover_docker;
+use crate::crypto::SecretCipher;
+use crate::docker::{DockerDiscoverySnapshot, discover_docker};
 use crate::entities::{api_key, fw_docker_inter_rule, fw_settings, fw_zone_rule};
 use crate::error::AppError;
 use crate::extract::{StrictJson, StrictPath};
@@ -46,6 +47,29 @@ fn ensure_can_manage_settings(caller: &api_key::Model) -> Result<(), AppError> {
             "Missing can_manage_settings permission".to_owned(),
         ))
     }
+}
+
+fn json_or_default<T: serde::de::DeserializeOwned + Default>(raw: &str) -> T {
+    serde_json::from_str(raw).unwrap_or_default()
+}
+
+fn trim_nonempty(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    })
+}
+
+async fn discover_docker_from_settings(
+    state: &AppState,
+) -> Result<DockerDiscoverySnapshot, AppError> {
+    let settings = fw_settings::Entity::find_by_id(1).one(&state.db).await?;
+    let endpoint = settings
+        .as_ref()
+        .map_or("unix:///var/run/docker.sock", |s| {
+            s.docker_endpoint.as_str()
+        });
+    Ok(discover_docker(&state.http, endpoint).await)
 }
 
 /// Serialized representation of global `firewall.settings` configuration.
@@ -106,36 +130,37 @@ impl From<fw_settings::Model> for FwSettingsResponse {
     fn from(m: fw_settings::Model) -> Self {
         Self {
             main_inter: m.main_inter,
-            inter_out: serde_json::from_str(&m.inter_out_json).unwrap_or_default(),
-            interface_to_go_outside: serde_json::from_str(&m.interface_to_go_outside_json)
-                .unwrap_or_default(),
-            intern_interface_have_access_as_local: serde_json::from_str(
+            inter_out: json_or_default(&m.inter_out_json),
+            interface_to_go_outside: json_or_default(&m.interface_to_go_outside_json),
+            intern_interface_have_access_as_local: json_or_default(
                 &m.intern_interface_have_access_as_local_json,
-            )
-            .unwrap_or_default(),
-            interface_local: serde_json::from_str(&m.interface_local_json).unwrap_or_default(),
-            interface_with_dhcp: serde_json::from_str(&m.interface_with_dhcp_json)
-                .unwrap_or_default(),
-            interface_with_no_rules: serde_json::from_str(&m.interface_with_no_rules_json)
-                .unwrap_or_default(),
-            docker_network_with_internet_access: serde_json::from_str(
+            ),
+            interface_local: json_or_default(&m.interface_local_json),
+            interface_with_dhcp: json_or_default(&m.interface_with_dhcp_json),
+            interface_with_no_rules: json_or_default(&m.interface_with_no_rules_json),
+            docker_network_with_internet_access: json_or_default(
                 &m.docker_network_with_internet_access_json,
-            )
-            .unwrap_or_default(),
-            docker_network_with_access: serde_json::from_str(&m.docker_network_with_access_json)
-                .unwrap_or_default(),
-            ip_autor: serde_json::from_str(&m.ip_autor_json).unwrap_or_default(),
-            ip_autor_dnat_port_tcp: serde_json::from_str(&m.ip_autor_dnat_port_tcp_json)
-                .unwrap_or_default(),
-            ip_autor_dnat_port_udp: serde_json::from_str(&m.ip_autor_dnat_port_udp_json)
-                .unwrap_or_default(),
+            ),
+            docker_network_with_access: json_or_default(&m.docker_network_with_access_json),
+            ip_autor: json_or_default(&m.ip_autor_json),
+            ip_autor_dnat_port_tcp: json_or_default(&m.ip_autor_dnat_port_tcp_json),
+            ip_autor_dnat_port_udp: json_or_default(&m.ip_autor_dnat_port_udp_json),
             country_open_port: m.country_open_port,
             blocked_country: m.blocked_country,
             blocked_country_2: m.blocked_country_2,
             docker_endpoint: m.docker_endpoint,
-            output_dir: m.output_dir,
+            output_dir: if m.output_dir.trim().is_empty() {
+                crate::api::system::default_output_dir()
+            } else {
+                m.output_dir
+            },
             tools_script_path: m.tools_script_path,
-            hook_executor_url: m.hook_executor_url,
+            hook_executor_url: m
+                .hook_executor_url
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(crate::api::system::redact_url_credentials),
             has_hook_api_key: m
                 .hook_executor_api_key
                 .as_deref()
@@ -143,7 +168,7 @@ impl From<fw_settings::Model> for FwSettingsResponse {
             has_hook_signing_secret: m
                 .hook_executor_signing_secret
                 .as_deref()
-                .is_some_and(|s| !s.is_empty()),
+                .is_some_and(|s| !s.trim().is_empty()),
             hook_reload_name: m.hook_reload_name,
             hook_update_containers_name: m.hook_update_containers_name,
             updated_at: m.updated_at,
@@ -203,19 +228,50 @@ pub struct UpdateFwSettingsRequest {
     pub hook_update_containers_name: Option<String>,
 }
 
-fn validate_string_list<F>(items: Vec<String>, validator: F) -> Result<Vec<String>, AppError>
+fn set_json_list<F>(
+    slot: &mut sea_orm::ActiveValue<String>,
+    input: Option<Vec<String>>,
+    validator: F,
+) -> Result<(), AppError>
 where
     F: Fn(&str) -> Result<String, AppError>,
 {
-    let mut out = Vec::new();
-    for raw in items {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        out.push(validator(trimmed)?);
+    if let Some(items) = input {
+        let valid: Vec<String> = items
+            .into_iter()
+            .filter_map(|raw| {
+                let t = raw.trim();
+                (!t.is_empty()).then(|| validator(t))
+            })
+            .collect::<Result<_, _>>()?;
+        *slot = Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
     }
-    Ok(out)
+    Ok(())
+}
+
+fn set_if_nonempty<F>(
+    slot: &mut sea_orm::ActiveValue<String>,
+    input: Option<String>,
+    validator: F,
+) -> Result<(), AppError>
+where
+    F: Fn(&str) -> Result<String, AppError>,
+{
+    if let Some(trimmed) = trim_nonempty(input) {
+        *slot = Set(validator(&trimmed)?);
+    }
+    Ok(())
+}
+
+fn seal_if_nonempty(
+    slot: &mut sea_orm::ActiveValue<Option<String>>,
+    input: Option<String>,
+    cipher: &SecretCipher,
+) -> Result<(), AppError> {
+    if let Some(trimmed) = trim_nonempty(input) {
+        *slot = Set(Some(cipher.seal(&trimmed)?));
+    }
+    Ok(())
 }
 
 /// `GET /api/firewall/settings` — Retrieve global firewall settings.
@@ -234,156 +290,157 @@ pub async fn get_settings(
     Ok(Json(FwSettingsResponse::from(model)))
 }
 
-fn apply_interface_settings(
+fn apply_list_settings(
     active: &mut fw_settings::ActiveModel,
-    payload: UpdateFwSettingsRequest,
-) -> Result<UpdateFwSettingsRequest, AppError> {
-    let mut rest = payload;
-    if let Some(main_inter) = rest.main_inter.take() {
+    payload: &mut UpdateFwSettingsRequest,
+) -> Result<(), AppError> {
+    if let Some(main_inter) = payload.main_inter.take() {
         active.main_inter = Set(validate_interface_name("main_inter", &main_inter)?);
     }
-    if let Some(v) = rest.inter_out.take() {
-        let valid = validate_string_list(v, |s| validate_interface_spec("inter_out", s))?;
-        active.inter_out_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
+    for (slot, field, val) in [
+        (
+            &mut active.inter_out_json,
+            "inter_out",
+            payload.inter_out.take(),
+        ),
+        (
+            &mut active.interface_to_go_outside_json,
+            "interface_to_go_outside",
+            payload.interface_to_go_outside.take(),
+        ),
+        (
+            &mut active.intern_interface_have_access_as_local_json,
+            "intern_interface_have_access_as_local",
+            payload.intern_interface_have_access_as_local.take(),
+        ),
+        (
+            &mut active.interface_local_json,
+            "interface_local",
+            payload.interface_local.take(),
+        ),
+        (
+            &mut active.interface_with_no_rules_json,
+            "interface_with_no_rules",
+            payload.interface_with_no_rules.take(),
+        ),
+    ] {
+        set_json_list(slot, val, |s| validate_interface_spec(field, s))?;
     }
-    if let Some(v) = rest.interface_to_go_outside.take() {
-        let valid =
-            validate_string_list(v, |s| validate_interface_spec("interface_to_go_outside", s))?;
-        active.interface_to_go_outside_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = rest.intern_interface_have_access_as_local.take() {
-        let valid = validate_string_list(v, |s| {
-            validate_interface_spec("intern_interface_have_access_as_local", s)
-        })?;
-        active.intern_interface_have_access_as_local_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = rest.interface_local.take() {
-        let valid = validate_string_list(v, |s| validate_interface_spec("interface_local", s))?;
-        active.interface_local_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = rest.interface_with_dhcp.take() {
-        let mut clean_map = BTreeMap::new();
-        for (iface, enabled) in v {
-            let clean_iface = validate_interface_spec("interface_with_dhcp", &iface)?;
-            clean_map.insert(clean_iface, enabled);
-        }
+    if let Some(v) = payload.interface_with_dhcp.take() {
+        let clean_map = v
+            .into_iter()
+            .map(|(iface, enabled)| {
+                Ok((
+                    validate_interface_spec("interface_with_dhcp", &iface)?,
+                    enabled,
+                ))
+            })
+            .collect::<Result<BTreeMap<_, _>, AppError>>()?;
         active.interface_with_dhcp_json =
             Set(serde_json::to_string(&clean_map).unwrap_or_else(|_| "{}".to_owned()));
     }
-    if let Some(v) = rest.interface_with_no_rules.take() {
-        let valid =
-            validate_string_list(v, |s| validate_interface_spec("interface_with_no_rules", s))?;
-        active.interface_with_no_rules_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
+    for (slot, field, val) in [
+        (
+            &mut active.docker_network_with_internet_access_json,
+            "docker_network_with_internet_access",
+            payload.docker_network_with_internet_access.take(),
+        ),
+        (
+            &mut active.docker_network_with_access_json,
+            "docker_network_with_access",
+            payload.docker_network_with_access.take(),
+        ),
+    ] {
+        set_json_list(slot, val, |s| validate_docker_name(field, s))?;
     }
-    Ok(rest)
-}
-
-fn apply_network_and_country_settings(
-    active: &mut fw_settings::ActiveModel,
-    payload: &mut UpdateFwSettingsRequest,
-) -> Result<(), AppError> {
-    if let Some(v) = payload.docker_network_with_internet_access.take() {
-        let valid = validate_string_list(v, |s| {
-            validate_docker_name("docker_network_with_internet_access", s)
-        })?;
-        active.docker_network_with_internet_access_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = payload.docker_network_with_access.take() {
-        let valid =
-            validate_string_list(v, |s| validate_docker_name("docker_network_with_access", s))?;
-        active.docker_network_with_access_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = payload.ip_autor.take() {
-        let valid = validate_string_list(v, |s| validate_ip_or_cidr("ip_autor", s))?;
-        active.ip_autor_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = payload.ip_autor_dnat_port_tcp.take() {
-        let valid = validate_string_list(v, |s| validate_dnat_spec("ip_autor_dnat_port_tcp", s))?;
-        active.ip_autor_dnat_port_tcp_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = payload.ip_autor_dnat_port_udp.take() {
-        let valid = validate_string_list(v, |s| validate_dnat_spec("ip_autor_dnat_port_udp", s))?;
-        active.ip_autor_dnat_port_udp_json =
-            Set(serde_json::to_string(&valid).unwrap_or_else(|_| "[]".to_owned()));
-    }
-    if let Some(v) = payload.country_open_port.take() {
-        active.country_open_port = Set(validate_country_codes("country_open_port", &v)?);
-    }
-    if let Some(v) = payload.blocked_country.take() {
-        active.blocked_country = Set(validate_country_codes("blocked_country", &v)?);
-    }
-    if let Some(v) = payload.blocked_country_2.take() {
-        active.blocked_country_2 = Set(validate_country_codes("blocked_country_2", &v)?);
+    set_json_list(&mut active.ip_autor_json, payload.ip_autor.take(), |s| {
+        validate_ip_or_cidr("ip_autor", s)
+    })?;
+    for (slot, field, val) in [
+        (
+            &mut active.ip_autor_dnat_port_tcp_json,
+            "ip_autor_dnat_port_tcp",
+            payload.ip_autor_dnat_port_tcp.take(),
+        ),
+        (
+            &mut active.ip_autor_dnat_port_udp_json,
+            "ip_autor_dnat_port_udp",
+            payload.ip_autor_dnat_port_udp.take(),
+        ),
+    ] {
+        set_json_list(slot, val, |s| validate_dnat_spec(field, s))?;
     }
     Ok(())
 }
 
-fn apply_infra_and_hook_settings(
+fn apply_infra_settings(
     state: &AppState,
     active: &mut fw_settings::ActiveModel,
-    payload: &mut UpdateFwSettingsRequest,
+    payload: UpdateFwSettingsRequest,
 ) -> Result<(), AppError> {
-    if let Some(v) = payload.docker_endpoint.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.docker_endpoint = Set(validate_docker_endpoint(trimmed)?);
+    for (slot, field, val) in [
+        (
+            &mut active.country_open_port,
+            "country_open_port",
+            payload.country_open_port,
+        ),
+        (
+            &mut active.blocked_country,
+            "blocked_country",
+            payload.blocked_country,
+        ),
+        (
+            &mut active.blocked_country_2,
+            "blocked_country_2",
+            payload.blocked_country_2,
+        ),
+    ] {
+        if let Some(v) = val {
+            *slot = Set(validate_country_codes(field, &v)?);
         }
     }
-    if let Some(v) = payload.output_dir.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.output_dir = Set(validate_safe_path("output_dir", trimmed)?);
-        }
+    set_if_nonempty(
+        &mut active.docker_endpoint,
+        payload.docker_endpoint,
+        validate_docker_endpoint,
+    )?;
+    if let Some(v) = payload.output_dir {
+        active.output_dir = Set(match trim_nonempty(Some(v)) {
+            Some(trimmed) => validate_safe_path("output_dir", &trimmed)?,
+            None => crate::api::system::default_output_dir(),
+        });
     }
-    if let Some(v) = payload.tools_script_path.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.tools_script_path = Set(validate_safe_path("tools_script_path", trimmed)?);
-        }
+    set_if_nonempty(
+        &mut active.tools_script_path,
+        payload.tools_script_path,
+        |s| validate_safe_path("tools_script_path", s),
+    )?;
+    if let Some(v) = payload.hook_executor_url {
+        active.hook_executor_url = Set(match trim_nonempty(Some(v)) {
+            Some(trimmed) => Some(validate_http_url("hook_executor_url", &trimmed)?),
+            None => None,
+        });
     }
-    if let Some(v) = payload.hook_executor_url.take() {
-        let trimmed = v.trim();
-        if trimmed.is_empty() {
-            active.hook_executor_url = Set(None);
-        } else {
-            active.hook_executor_url = Set(Some(validate_http_url("hook_executor_url", trimmed)?));
-        }
-    }
-    if let Some(v) = payload.hook_executor_api_key.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.hook_executor_api_key = Set(Some(state.cipher.seal(trimmed)?));
-        }
-    }
-    if let Some(v) = payload.hook_executor_signing_secret.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.hook_executor_signing_secret = Set(Some(state.cipher.seal(trimmed)?));
-        }
-    }
-    if let Some(v) = payload.hook_reload_name.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.hook_reload_name = Set(validate_hook_name("hook_reload_name", trimmed)?);
-        }
-    }
-    if let Some(v) = payload.hook_update_containers_name.take() {
-        let trimmed = v.trim();
-        if !trimmed.is_empty() {
-            active.hook_update_containers_name =
-                Set(validate_hook_name("hook_update_containers_name", trimmed)?);
-        }
-    }
-    Ok(())
+    seal_if_nonempty(
+        &mut active.hook_executor_api_key,
+        payload.hook_executor_api_key,
+        &state.cipher,
+    )?;
+    seal_if_nonempty(
+        &mut active.hook_executor_signing_secret,
+        payload.hook_executor_signing_secret,
+        &state.cipher,
+    )?;
+    set_if_nonempty(
+        &mut active.hook_reload_name,
+        payload.hook_reload_name,
+        |s| validate_hook_name("hook_reload_name", s),
+    )?;
+    set_if_nonempty(
+        &mut active.hook_update_containers_name,
+        payload.hook_update_containers_name,
+        |s| validate_hook_name("hook_update_containers_name", s),
+    )
 }
 
 /// `PUT /api/firewall/settings` — Update global firewall settings.
@@ -394,7 +451,7 @@ pub async fn update_settings(
     State(state): State<AppState>,
     Extension(caller): Extension<api_key::Model>,
     Extension(client_ip): Extension<ClientIp>,
-    StrictJson(payload): StrictJson<UpdateFwSettingsRequest>,
+    StrictJson(mut payload): StrictJson<UpdateFwSettingsRequest>,
 ) -> Result<Json<FwSettingsResponse>, AppError> {
     ensure_can_manage_settings(&caller)?;
 
@@ -404,10 +461,8 @@ pub async fn update_settings(
         .ok_or(AppError::NotFound)?;
 
     let mut active: fw_settings::ActiveModel = existing.into();
-    let mut rest = apply_interface_settings(&mut active, payload)?;
-    apply_network_and_country_settings(&mut active, &mut rest)?;
-    apply_infra_and_hook_settings(&state, &mut active, &mut rest)?;
-
+    apply_list_settings(&mut active, &mut payload)?;
+    apply_infra_settings(&state, &mut active, payload)?;
     active.updated_at = Set(OffsetDateTime::now_utc());
     let updated = active.update(&state.db).await?;
 
@@ -477,65 +532,29 @@ const fn default_true() -> bool {
     true
 }
 
-/// `GET /api/firewall/zones` — List all zone rules enriched with live Docker container state.
-///
-/// # Errors
-/// Returns [`AppError`] if the caller lacks permissions or the database lookup fails.
-pub async fn list_zone_rules(
-    State(state): State<AppState>,
-    Extension(caller): Extension<api_key::Model>,
-) -> Result<Json<Vec<ZoneRuleResponse>>, AppError> {
-    ensure_can_manage_settings(&caller)?;
-    let settings = fw_settings::Entity::find_by_id(1).one(&state.db).await?;
-    let endpoint = settings
-        .as_ref()
-        .map_or("unix:///var/run/docker.sock", |s| {
-            s.docker_endpoint.as_str()
-        });
-    let docker = discover_docker(&state.http, endpoint).await;
-
-    let rules = fw_zone_rule::Entity::find()
-        .order_by_asc(fw_zone_rule::Column::SortOrder)
-        .all(&state.db)
-        .await?;
-
-    let out = rules
-        .into_iter()
-        .map(|r| {
-            let status = r
-                .container_name
-                .as_deref()
-                .map(|c| docker.container_status(c).to_owned());
-            ZoneRuleResponse {
-                id: r.id,
-                zone: r.zone,
-                rule_kind: r.rule_kind,
-                value: r.value,
-                container_name: r.container_name,
-                container_status: status,
-                enabled: r.enabled,
-                comment: r.comment,
-                sort_order: r.sort_order,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-            }
-        })
-        .collect();
-    Ok(Json(out))
+fn zone_rule_response(
+    r: fw_zone_rule::Model,
+    container_status: Option<String>,
+) -> ZoneRuleResponse {
+    ZoneRuleResponse {
+        id: r.id,
+        zone: r.zone,
+        rule_kind: r.rule_kind,
+        value: r.value,
+        container_name: r.container_name,
+        container_status,
+        enabled: r.enabled,
+        comment: r.comment,
+        sort_order: r.sort_order,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
 }
 
-/// `POST /api/firewall/zones` — Create a zone rule.
-///
-/// # Errors
-/// Returns [`AppError`] if the caller lacks permissions or inputs are invalid.
-pub async fn create_zone_rule(
-    State(state): State<AppState>,
-    Extension(caller): Extension<api_key::Model>,
-    Extension(client_ip): Extension<ClientIp>,
-    StrictJson(payload): StrictJson<UpsertZoneRuleRequest>,
-) -> Result<(StatusCode, Json<ZoneRuleResponse>), AppError> {
-    ensure_can_manage_settings(&caller)?;
-
+fn apply_zone_rule_payload(
+    active: &mut fw_zone_rule::ActiveModel,
+    payload: UpsertZoneRuleRequest,
+) -> Result<(), AppError> {
     let zone = payload.zone.trim().to_owned();
     if !VALID_ZONES.contains(&zone.as_str()) {
         return Err(AppError::InvalidInput(format!(
@@ -555,25 +574,66 @@ pub async fn create_zone_rule(
         ));
     }
     let (value, container_name) = validate_zone_rule_value(&rule_kind, &payload.value)?;
+    active.zone = Set(zone);
+    active.rule_kind = Set(rule_kind);
+    active.value = Set(value);
+    active.container_name = Set(container_name);
+    active.enabled = Set(payload.enabled);
+    active.comment = Set(trim_nonempty(payload.comment));
+    active.sort_order = Set(payload.sort_order);
+    Ok(())
+}
+
+/// `GET /api/firewall/zones` — List all zone rules enriched with live Docker container state.
+///
+/// # Errors
+/// Returns [`AppError`] if the caller lacks permissions or the database lookup fails.
+pub async fn list_zone_rules(
+    State(state): State<AppState>,
+    Extension(caller): Extension<api_key::Model>,
+) -> Result<Json<Vec<ZoneRuleResponse>>, AppError> {
+    ensure_can_manage_settings(&caller)?;
+    let docker = discover_docker_from_settings(&state).await?;
+    let rules = fw_zone_rule::Entity::find()
+        .order_by_asc(fw_zone_rule::Column::SortOrder)
+        .all(&state.db)
+        .await?;
+
+    let out = rules
+        .into_iter()
+        .map(|r| {
+            let status = r
+                .container_name
+                .as_deref()
+                .map(|c| docker.container_status(c).to_owned());
+            zone_rule_response(r, status)
+        })
+        .collect();
+    Ok(Json(out))
+}
+
+/// `POST /api/firewall/zones` — Create a zone rule.
+///
+/// # Errors
+/// Returns [`AppError`] if the caller lacks permissions or inputs are invalid.
+pub async fn create_zone_rule(
+    State(state): State<AppState>,
+    Extension(caller): Extension<api_key::Model>,
+    Extension(client_ip): Extension<ClientIp>,
+    StrictJson(payload): StrictJson<UpsertZoneRuleRequest>,
+) -> Result<(StatusCode, Json<ZoneRuleResponse>), AppError> {
+    ensure_can_manage_settings(&caller)?;
 
     let now = OffsetDateTime::now_utc();
     let id = Uuid::new_v4();
-    let model = fw_zone_rule::ActiveModel {
+    let mut active = fw_zone_rule::ActiveModel {
         id: Set(id),
-        zone: Set(zone.clone()),
-        rule_kind: Set(rule_kind.clone()),
-        value: Set(value.clone()),
-        container_name: Set(container_name.clone()),
-        enabled: Set(payload.enabled),
-        comment: Set(payload
-            .comment
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty())),
-        sort_order: Set(payload.sort_order),
         created_at: Set(now),
         updated_at: Set(now),
+        ..Default::default()
     };
-    let inserted = model.insert(&state.db).await?;
+    apply_zone_rule_payload(&mut active, payload)?;
+    let inserted = active.insert(&state.db).await?;
 
     record_audit(
         &state.db,
@@ -581,25 +641,16 @@ pub async fn create_zone_rule(
         client_ip,
         "CREATE_ZONE_RULE",
         Some(id.to_string()),
-        Some(format!("Created zone rule {zone}:{rule_kind}={value}")),
+        Some(format!(
+            "Created zone rule {}:{}={}",
+            inserted.zone, inserted.rule_kind, inserted.value
+        )),
     )
     .await?;
 
     Ok((
         StatusCode::CREATED,
-        Json(ZoneRuleResponse {
-            id: inserted.id,
-            zone: inserted.zone,
-            rule_kind: inserted.rule_kind,
-            value: inserted.value,
-            container_name: inserted.container_name,
-            container_status: None,
-            enabled: inserted.enabled,
-            comment: inserted.comment,
-            sort_order: inserted.sort_order,
-            created_at: inserted.created_at,
-            updated_at: inserted.updated_at,
-        }),
+        Json(zone_rule_response(inserted, None)),
     ))
 }
 
@@ -621,35 +672,8 @@ pub async fn update_zone_rule(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let zone = payload.zone.trim().to_owned();
-    if !VALID_ZONES.contains(&zone.as_str()) {
-        return Err(AppError::InvalidInput(format!("Invalid zone '{zone}'")));
-    }
-    let rule_kind = payload.rule_kind.trim().to_owned();
-    if !VALID_RULE_KINDS.contains(&rule_kind.as_str()) {
-        return Err(AppError::InvalidInput(format!(
-            "Invalid rule_kind '{rule_kind}'"
-        )));
-    }
-    if zone == "ip_autor" && rule_kind != "DockerTCP" && rule_kind != "DockerUDP" {
-        return Err(AppError::InvalidInput(
-            "Zone 'ip_autor' only supports DockerTCP and DockerUDP zone rules (use IPAutor settings for DNAT/trusted IPs)"
-                .to_owned(),
-        ));
-    }
-    let (value, container_name) = validate_zone_rule_value(&rule_kind, &payload.value)?;
-
     let mut active: fw_zone_rule::ActiveModel = existing.into();
-    active.zone = Set(zone.clone());
-    active.rule_kind = Set(rule_kind.clone());
-    active.value = Set(value.clone());
-    active.container_name = Set(container_name);
-    active.enabled = Set(payload.enabled);
-    active.comment = Set(payload
-        .comment
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty()));
-    active.sort_order = Set(payload.sort_order);
+    apply_zone_rule_payload(&mut active, payload)?;
     active.updated_at = Set(OffsetDateTime::now_utc());
 
     let updated = active.update(&state.db).await?;
@@ -661,25 +685,13 @@ pub async fn update_zone_rule(
         "UPDATE_ZONE_RULE",
         Some(id.to_string()),
         Some(format!(
-            "Updated zone rule {zone}:{rule_kind}={value} (enabled={})",
-            updated.enabled
+            "Updated zone rule {}:{}={} (enabled={})",
+            updated.zone, updated.rule_kind, updated.value, updated.enabled
         )),
     )
     .await?;
 
-    Ok(Json(ZoneRuleResponse {
-        id: updated.id,
-        zone: updated.zone,
-        rule_kind: updated.rule_kind,
-        value: updated.value,
-        container_name: updated.container_name,
-        container_status: None,
-        enabled: updated.enabled,
-        comment: updated.comment,
-        sort_order: updated.sort_order,
-        created_at: updated.created_at,
-        updated_at: updated.updated_at,
-    }))
+    Ok(Json(zone_rule_response(updated, None)))
 }
 
 /// `DELETE /api/firewall/zones/{id}` — Delete a zone rule.
@@ -776,6 +788,28 @@ pub struct UpsertDockerInterRuleRequest {
     pub sort_order: i32,
 }
 
+fn docker_inter_response(
+    r: fw_docker_inter_rule::Model,
+    source_status: String,
+    destination_status: String,
+) -> DockerInterRuleResponse {
+    DockerInterRuleResponse {
+        id: r.id,
+        source_container: r.source_container,
+        source_status,
+        destination_container: r.destination_container,
+        destination_status,
+        network_name: r.network_name,
+        proto: r.proto,
+        ports: r.ports,
+        enabled: r.enabled,
+        comment: r.comment,
+        sort_order: r.sort_order,
+        created_at: r.created_at,
+        updated_at: r.updated_at,
+    }
+}
+
 /// `GET /api/firewall/docker-rules` — List all inter-container rules with live container statuses.
 ///
 /// # Errors
@@ -785,14 +819,7 @@ pub async fn list_docker_inter_rules(
     Extension(caller): Extension<api_key::Model>,
 ) -> Result<Json<Vec<DockerInterRuleResponse>>, AppError> {
     ensure_can_manage_settings(&caller)?;
-    let settings = fw_settings::Entity::find_by_id(1).one(&state.db).await?;
-    let endpoint = settings
-        .as_ref()
-        .map_or("unix:///var/run/docker.sock", |s| {
-            s.docker_endpoint.as_str()
-        });
-    let docker = discover_docker(&state.http, endpoint).await;
-
+    let docker = discover_docker_from_settings(&state).await?;
     let rules = fw_docker_inter_rule::Entity::find()
         .order_by_asc(fw_docker_inter_rule::Column::SortOrder)
         .all(&state.db)
@@ -803,21 +830,7 @@ pub async fn list_docker_inter_rules(
         .map(|r| {
             let src_status = docker.container_status(&r.source_container).to_owned();
             let dst_status = docker.container_status(&r.destination_container).to_owned();
-            DockerInterRuleResponse {
-                id: r.id,
-                source_container: r.source_container,
-                source_status: src_status,
-                destination_container: r.destination_container,
-                destination_status: dst_status,
-                network_name: r.network_name,
-                proto: r.proto,
-                ports: r.ports,
-                enabled: r.enabled,
-                comment: r.comment,
-                sort_order: r.sort_order,
-                created_at: r.created_at,
-                updated_at: r.updated_at,
-            }
+            docker_inter_response(r, src_status, dst_status)
         })
         .collect();
     Ok(Json(out))
@@ -845,23 +858,21 @@ pub async fn create_docker_inter_rule(
 
     let now = OffsetDateTime::now_utc();
     let id = Uuid::new_v4();
-    let model = fw_docker_inter_rule::ActiveModel {
+    let inserted = fw_docker_inter_rule::ActiveModel {
         id: Set(id),
-        source_container: Set(src.clone()),
-        destination_container: Set(dst.clone()),
-        network_name: Set(net.clone()),
-        proto: Set(proto.clone()),
-        ports: Set(ports.clone()),
+        source_container: Set(src),
+        destination_container: Set(dst),
+        network_name: Set(net),
+        proto: Set(proto),
+        ports: Set(ports),
         enabled: Set(payload.enabled),
-        comment: Set(payload
-            .comment
-            .map(|c| c.trim().to_owned())
-            .filter(|c| !c.is_empty())),
+        comment: Set(trim_nonempty(payload.comment)),
         sort_order: Set(payload.sort_order),
         created_at: Set(now),
         updated_at: Set(now),
-    };
-    let inserted = model.insert(&state.db).await?;
+    }
+    .insert(&state.db)
+    .await?;
 
     record_audit(
         &state.db,
@@ -870,28 +881,23 @@ pub async fn create_docker_inter_rule(
         "CREATE_DOCKER_RULE",
         Some(id.to_string()),
         Some(format!(
-            "Created Docker rule {src};{dst};{net};{proto};{ports}"
+            "Created Docker rule {};{};{};{};{}",
+            inserted.source_container,
+            inserted.destination_container,
+            inserted.network_name,
+            inserted.proto,
+            inserted.ports
         )),
     )
     .await?;
 
     Ok((
         StatusCode::CREATED,
-        Json(DockerInterRuleResponse {
-            id: inserted.id,
-            source_container: inserted.source_container,
-            source_status: "unknown".to_owned(),
-            destination_container: inserted.destination_container,
-            destination_status: "unknown".to_owned(),
-            network_name: inserted.network_name,
-            proto: inserted.proto,
-            ports: inserted.ports,
-            enabled: inserted.enabled,
-            comment: inserted.comment,
-            sort_order: inserted.sort_order,
-            created_at: inserted.created_at,
-            updated_at: inserted.updated_at,
-        }),
+        Json(docker_inter_response(
+            inserted,
+            "unknown".to_owned(),
+            "unknown".to_owned(),
+        )),
     ))
 }
 
@@ -922,16 +928,13 @@ pub async fn update_docker_inter_rule(
     )?;
 
     let mut active: fw_docker_inter_rule::ActiveModel = existing.into();
-    active.source_container = Set(src.clone());
-    active.destination_container = Set(dst.clone());
-    active.network_name = Set(net.clone());
-    active.proto = Set(proto.clone());
-    active.ports = Set(ports.clone());
+    active.source_container = Set(src);
+    active.destination_container = Set(dst);
+    active.network_name = Set(net);
+    active.proto = Set(proto);
+    active.ports = Set(ports);
     active.enabled = Set(payload.enabled);
-    active.comment = Set(payload
-        .comment
-        .map(|c| c.trim().to_owned())
-        .filter(|c| !c.is_empty()));
+    active.comment = Set(trim_nonempty(payload.comment));
     active.sort_order = Set(payload.sort_order);
     active.updated_at = Set(OffsetDateTime::now_utc());
 
@@ -944,27 +947,22 @@ pub async fn update_docker_inter_rule(
         "UPDATE_DOCKER_RULE",
         Some(id.to_string()),
         Some(format!(
-            "Updated Docker rule {src};{dst};{net};{proto};{ports} (enabled={})",
+            "Updated Docker rule {};{};{};{};{} (enabled={})",
+            updated.source_container,
+            updated.destination_container,
+            updated.network_name,
+            updated.proto,
+            updated.ports,
             updated.enabled
         )),
     )
     .await?;
 
-    Ok(Json(DockerInterRuleResponse {
-        id: updated.id,
-        source_container: updated.source_container,
-        source_status: "unknown".to_owned(),
-        destination_container: updated.destination_container,
-        destination_status: "unknown".to_owned(),
-        network_name: updated.network_name,
-        proto: updated.proto,
-        ports: updated.ports,
-        enabled: updated.enabled,
-        comment: updated.comment,
-        sort_order: updated.sort_order,
-        created_at: updated.created_at,
-        updated_at: updated.updated_at,
-    }))
+    Ok(Json(docker_inter_response(
+        updated,
+        "unknown".to_owned(),
+        "unknown".to_owned(),
+    )))
 }
 
 /// `DELETE /api/firewall/docker-rules/{id}` — Delete an inter-container rule.

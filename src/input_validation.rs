@@ -28,26 +28,38 @@ pub fn has_shell_metachars(raw: &str, allow_semicolon: bool) -> bool {
     })
 }
 
+fn validate_ident(
+    field: &str,
+    raw: &str,
+    max_len: usize,
+    allow_colon: bool,
+    kind_label: &str,
+) -> Result<String, AppError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > max_len {
+        return Err(AppError::InvalidInput(format!(
+            "{field} must be between 1 and {max_len} characters"
+        )));
+    }
+    let mut chars = trimmed.chars();
+    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
+    let rest_ok = chars.all(|c| {
+        c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-') || (allow_colon && c == ':')
+    });
+    if !first_ok || !rest_ok {
+        return Err(AppError::InvalidInput(format!(
+            "{field} contains invalid {kind_label} '{trimmed}'"
+        )));
+    }
+    Ok(trimmed.to_owned())
+}
+
 /// Validates a Linux network interface identifier (e.g. `out`, `eth0`, `enp0s3.10`).
 ///
 /// # Errors
 /// Returns [`AppError::InvalidInput`] if empty, too long, or containing illegal characters.
 pub fn validate_interface_name(field: &str, raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 32 {
-        return Err(AppError::InvalidInput(format!(
-            "{field} must be between 1 and 32 characters"
-        )));
-    }
-    let mut chars = trimmed.chars();
-    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'));
-    if !first_ok || !rest_ok {
-        return Err(AppError::InvalidInput(format!(
-            "{field} contains invalid interface name '{trimmed}'"
-        )));
-    }
-    Ok(trimmed.to_owned())
+    validate_ident(field, raw, 32, true, "interface name")
 }
 
 /// Validates an interface specification entry (`iface` or `iface;cidr_or_set;cidr6_or_set`).
@@ -96,21 +108,7 @@ pub fn validate_interface_spec(field: &str, raw: &str) -> Result<String, AppErro
 /// # Errors
 /// Returns [`AppError::InvalidInput`] if empty or containing invalid characters.
 pub fn validate_docker_name(field: &str, raw: &str) -> Result<String, AppError> {
-    let trimmed = raw.trim();
-    if trimmed.is_empty() || trimmed.len() > 128 {
-        return Err(AppError::InvalidInput(format!(
-            "{field} must be between 1 and 128 characters"
-        )));
-    }
-    let mut chars = trimmed.chars();
-    let first_ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric());
-    let rest_ok = chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'));
-    if !first_ok || !rest_ok {
-        return Err(AppError::InvalidInput(format!(
-            "{field} contains invalid identifier '{trimmed}'"
-        )));
-    }
-    Ok(trimmed.to_owned())
+    validate_ident(field, raw, 128, false, "identifier")
 }
 
 /// Validates a hook identifier (`[a-zA-Z0-9][a-zA-Z0-9._-]*`).
@@ -134,6 +132,21 @@ pub fn validate_ip_or_cidr(field: &str, raw: &str) -> Result<String, AppError> {
             "{field} contains invalid IP or CIDR '{trimmed}'"
         )))
     }
+}
+
+fn parse_nonzero_port(field: &str, token: &str) -> Result<u16, AppError> {
+    if !token.bytes().all(|b| b.is_ascii_digit()) {
+        return Err(AppError::InvalidInput(format!(
+            "{field} invalid port '{token}'"
+        )));
+    }
+    let port: u16 = token
+        .parse()
+        .map_err(|_| AppError::InvalidInput(format!("{field} invalid port '{token}'")))?;
+    if port == 0 {
+        return Err(AppError::InvalidInput(format!("{field} port must be >= 1")));
+    }
+    Ok(port)
 }
 
 /// Validates a TCP/UDP port (`1..=65535`) or iptables range (`start:end` or `start-end`).
@@ -161,35 +174,16 @@ pub fn validate_port_or_range(field: &str, raw: &str) -> Result<String, AppError
                 "{field} invalid port range '{trimmed}'"
             )));
         };
-        if !left.bytes().all(|b| b.is_ascii_digit()) || !right.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(AppError::InvalidInput(format!(
-                "{field} invalid port range '{trimmed}'"
-            )));
-        }
-        let start: u16 = left
-            .parse()
-            .map_err(|_| AppError::InvalidInput(format!("{field} invalid port '{left}'")))?;
-        let end: u16 = right
-            .parse()
-            .map_err(|_| AppError::InvalidInput(format!("{field} invalid port '{right}'")))?;
-        if start == 0 || start > end {
+        let start = parse_nonzero_port(field, left)?;
+        let end = parse_nonzero_port(field, right)?;
+        if start > end {
             return Err(AppError::InvalidInput(format!(
                 "{field} port range '{trimmed}' must satisfy 1 <= start <= end <= 65535"
             )));
         }
         Ok(trimmed.to_owned())
     } else {
-        if !trimmed.bytes().all(|b| b.is_ascii_digit()) {
-            return Err(AppError::InvalidInput(format!(
-                "{field} invalid port '{trimmed}'"
-            )));
-        }
-        let port: u16 = trimmed
-            .parse()
-            .map_err(|_| AppError::InvalidInput(format!("{field} invalid port '{trimmed}'")))?;
-        if port == 0 {
-            return Err(AppError::InvalidInput(format!("{field} port must be >= 1")));
-        }
+        let _ = parse_nonzero_port(field, trimmed)?;
         Ok(trimmed.to_owned())
     }
 }
@@ -482,6 +476,44 @@ pub fn is_non_public_ip(ip: IpAddr) -> bool {
     }
 }
 
+fn check_ssrf_host(url: &str) -> Result<(String, u16, Option<IpAddr>), AppError> {
+    let parsed =
+        Url::parse(url).map_err(|_| AppError::InvalidInput("Invalid blocklist URL".to_owned()))?;
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| AppError::InvalidInput("Blocklist URL missing host".to_owned()))?;
+    let clean_host = host_str
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let trimmed_host = clean_host.trim_end_matches('.');
+    let port = parsed.port_or_known_default().unwrap_or(80);
+    if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        if is_non_public_ip(ip) {
+            return Err(AppError::InvalidInput(format!(
+                "Blocklist host IP '{ip}' is in a restricted internal/private range"
+            )));
+        }
+        return Ok((trimmed_host.to_owned(), port, Some(ip)));
+    }
+    let lower = trimmed_host.to_ascii_lowercase();
+    if lower.is_empty()
+        || lower == "localhost"
+        || lower.ends_with(".localhost")
+        || lower == "local"
+        || std::path::Path::new(&lower)
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
+        || lower == "internal"
+        || lower.ends_with(".internal")
+    {
+        return Err(AppError::InvalidInput(format!(
+            "Blocklist host '{clean_host}' is restricted"
+        )));
+    }
+    Ok((clean_host, port, None))
+}
+
 /// Checks syntactic SSRF host restrictions (literal private/loopback IPs and local hostnames).
 ///
 /// # Errors
@@ -491,34 +523,7 @@ pub fn validate_blocklist_host_ssrf(url: &str, allow_private_urls: bool) -> Resu
     if allow_private_urls {
         return Ok(());
     }
-    let parsed =
-        Url::parse(url).map_err(|_| AppError::InvalidInput("Invalid blocklist URL".to_owned()))?;
-    let Some(host_str) = parsed.host_str() else {
-        return Err(AppError::InvalidInput(
-            "Blocklist URL missing host".to_owned(),
-        ));
-    };
-    let clean_host = host_str.trim_start_matches('[').trim_end_matches(']');
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        if is_non_public_ip(ip) {
-            return Err(AppError::InvalidInput(format!(
-                "Blocklist host IP '{ip}' is in a restricted internal/private range"
-            )));
-        }
-        return Ok(());
-    }
-    let lower = clean_host.to_ascii_lowercase();
-    if lower == "localhost"
-        || lower.ends_with(".localhost")
-        || Path::new(&lower)
-            .extension()
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("local"))
-        || lower.ends_with(".internal")
-    {
-        return Err(AppError::InvalidInput(format!(
-            "Blocklist host '{clean_host}' is restricted"
-        )));
-    }
+    let _ = check_ssrf_host(url)?;
     Ok(())
 }
 
@@ -532,28 +537,12 @@ pub async fn resolve_safe_blocklist_addrs(
     url: &str,
     allow_private_urls: bool,
 ) -> Result<Option<(String, Vec<SocketAddr>)>, AppError> {
-    validate_blocklist_host_ssrf(url, allow_private_urls)?;
     if allow_private_urls {
         return Ok(None);
     }
 
-    let parsed =
-        Url::parse(url).map_err(|_| AppError::InvalidInput("Invalid blocklist URL".to_owned()))?;
-    let host_str = parsed
-        .host_str()
-        .ok_or_else(|| AppError::InvalidInput("Blocklist URL missing host".to_owned()))?;
-    let clean_host = host_str
-        .trim_start_matches('[')
-        .trim_end_matches(']')
-        .to_owned();
-    let port = parsed.port_or_known_default().unwrap_or(80);
-
-    if let Ok(ip) = clean_host.parse::<IpAddr>() {
-        if is_non_public_ip(ip) {
-            return Err(AppError::InvalidInput(format!(
-                "Blocklist host IP '{ip}' is in a restricted internal/private range"
-            )));
-        }
+    let (clean_host, port, literal_ip) = check_ssrf_host(url)?;
+    if let Some(ip) = literal_ip {
         return Ok(Some((clean_host, vec![SocketAddr::new(ip, port)])));
     }
 
@@ -710,6 +699,10 @@ mod tests {
         assert!(validate_blocklist_host_ssrf("http://[fc00::1]/feed.txt", false).is_err());
         assert!(validate_blocklist_host_ssrf("http://[::ffff:127.0.0.1]/feed.txt", false).is_err());
         assert!(validate_blocklist_host_ssrf("http://localhost/feed.txt", false).is_err());
+        assert!(validate_blocklist_host_ssrf("http://localhost./feed.txt", false).is_err());
+        assert!(validate_blocklist_host_ssrf("http://sub.localhost./feed.txt", false).is_err());
+        assert!(validate_blocklist_host_ssrf("http://printer.local./feed.txt", false).is_err());
+        assert!(validate_blocklist_host_ssrf("http://meta.internal./feed.txt", false).is_err());
         assert!(validate_blocklist_host_ssrf("https://rules.example.org/drop.txt", false).is_ok());
     }
 }

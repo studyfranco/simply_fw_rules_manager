@@ -6,11 +6,18 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
+use std::sync::LazyLock;
 
 use regex::Regex;
-use sea_orm::{ActiveModelTrait, DatabaseConnection, EntityTrait, Set};
+use sea_orm::{ActiveModelTrait, ActiveValue, DatabaseConnection, EntityTrait, Set};
 use time::OffsetDateTime;
 use uuid::Uuid;
+
+static QUOTED_ITEM_RE: LazyLock<Option<Regex>> = LazyLock::new(|| Regex::new(r#""([^"]*)""#).ok());
+static ASSOC_DHCP_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"\["([^"]+)"\]=(\d+)"#).ok());
+static GET_LIST_RE: LazyLock<Option<Regex>> =
+    LazyLock::new(|| Regex::new(r#"^(#?)\s*generate_list\s+"([^"]+)"\s+"([^"]+)""#).ok());
 
 use crate::entities::{
     fw_blocklist, fw_docker_inter_rule, fw_settings, fw_special_rules, fw_zone_rule,
@@ -58,16 +65,26 @@ pub async fn seed_if_empty(
     Ok(Some(summary))
 }
 
+fn json_set<T: serde::Serialize>(val: &T) -> ActiveValue<String> {
+    Set(serde_json::to_string(val).unwrap_or_default())
+}
+
 async fn upsert_imported_settings(
     db: &DatabaseConnection,
-    parsed: &ParsedFirewallSettings,
+    parsed: ParsedFirewallSettings,
     now: OffsetDateTime,
 ) -> Result<(), sea_orm::DbErr> {
-    let output_dir = std::env::var("FW_OUTPUT_DIR").unwrap_or_else(|_| "/etc/firewall".to_owned());
-    let tools_path =
-        std::env::var("FW_TOOLS_PATH").unwrap_or_else(|_| "scripts_etc/firewall.tools".to_owned());
+    let output_dir = crate::api::system::default_output_dir();
+    let tools_path = std::env::var("FW_TOOLS_PATH")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "scripts_etc/firewall.tools".to_owned());
     let docker_endpoint = std::env::var("DOCKER_ENDPOINT")
-        .unwrap_or_else(|_| "unix:///var/run/docker.sock".to_owned());
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| "unix:///var/run/docker.sock".to_owned());
 
     let cipher =
         crate::crypto::SecretCipher::from_env().unwrap_or(crate::crypto::SecretCipher::Plaintext);
@@ -78,46 +95,30 @@ async fn upsert_imported_settings(
 
     let settings_model = fw_settings::ActiveModel {
         id: Set(1),
-        main_inter: Set(parsed.main_inter.clone()),
-        inter_out_json: Set(serde_json::to_string(&parsed.inter_out).unwrap_or_default()),
-        interface_to_go_outside_json: Set(
-            serde_json::to_string(&parsed.interface_to_go_outside).unwrap_or_default()
-        ),
-        intern_interface_have_access_as_local_json: Set(serde_json::to_string(
+        main_inter: Set(parsed.main_inter),
+        inter_out_json: json_set(&parsed.inter_out),
+        interface_to_go_outside_json: json_set(&parsed.interface_to_go_outside),
+        intern_interface_have_access_as_local_json: json_set(
             &parsed.intern_interface_have_access_as_local,
-        )
-        .unwrap_or_default()),
-        interface_local_json: Set(
-            serde_json::to_string(&parsed.interface_local).unwrap_or_default()
         ),
-        interface_with_dhcp_json: Set(
-            serde_json::to_string(&parsed.interface_with_dhcp).unwrap_or_default()
-        ),
-        interface_with_no_rules_json: Set(
-            serde_json::to_string(&parsed.interface_with_no_rules).unwrap_or_default()
-        ),
-        docker_network_with_internet_access_json: Set(serde_json::to_string(
+        interface_local_json: json_set(&parsed.interface_local),
+        interface_with_dhcp_json: json_set(&parsed.interface_with_dhcp),
+        interface_with_no_rules_json: json_set(&parsed.interface_with_no_rules),
+        docker_network_with_internet_access_json: json_set(
             &parsed.docker_network_with_internet_access,
-        )
-        .unwrap_or_default()),
-        docker_network_with_access_json: Set(serde_json::to_string(
-            &parsed.docker_network_with_access,
-        )
-        .unwrap_or_default()),
-        ip_autor_json: Set(serde_json::to_string(&parsed.ip_autor).unwrap_or_default()),
-        ip_autor_dnat_port_tcp_json: Set(
-            serde_json::to_string(&parsed.ip_autor_dnat_port_tcp).unwrap_or_default()
         ),
-        ip_autor_dnat_port_udp_json: Set(
-            serde_json::to_string(&parsed.ip_autor_dnat_port_udp).unwrap_or_default()
-        ),
-        country_open_port: Set(parsed.country_open_port.clone()),
-        blocked_country: Set(parsed.blocked_country.clone()),
-        blocked_country_2: Set(parsed.blocked_country_2.clone()),
+        docker_network_with_access_json: json_set(&parsed.docker_network_with_access),
+        ip_autor_json: json_set(&parsed.ip_autor),
+        ip_autor_dnat_port_tcp_json: json_set(&parsed.ip_autor_dnat_port_tcp),
+        ip_autor_dnat_port_udp_json: json_set(&parsed.ip_autor_dnat_port_udp),
+        country_open_port: Set(parsed.country_open_port),
+        blocked_country: Set(parsed.blocked_country),
+        blocked_country_2: Set(parsed.blocked_country_2),
         docker_endpoint: Set(docker_endpoint),
         output_dir: Set(output_dir),
         tools_script_path: Set(tools_path),
-        hook_executor_url: Set(crate::config::get_secret_or_env("HOOK_EXECUTOR_URL")),
+        hook_executor_url: Set(crate::config::get_secret_or_env("HOOK_EXECUTOR_URL")
+            .map(|raw| crate::api::system::redact_url_credentials(&raw))),
         hook_executor_api_key: Set(sealed_api_key),
         hook_executor_signing_secret: Set(sealed_signing_secret),
         hook_reload_name: Set("firewall-reload".to_owned()),
@@ -282,7 +283,7 @@ pub async fn import_from_directory(
     let special_raw = read_or_default("firewall.rules.special", DEFAULT_SPECIAL_RULES);
     let get_list_raw = read_or_default("firewall.get.list", DEFAULT_GET_LIST);
 
-    let parsed = parse_firewall_settings(&settings_raw);
+    let mut parsed = parse_firewall_settings(&settings_raw);
 
     if replace_existing {
         fw_docker_inter_rule::Entity::delete_many().exec(db).await?;
@@ -291,10 +292,11 @@ pub async fn import_from_directory(
     }
 
     let now = OffsetDateTime::now_utc();
-    upsert_imported_settings(db, &parsed, now).await?;
-    let docker_inter_count =
-        insert_imported_docker_rules(db, &parsed.docker_access_between_them, now).await?;
-    let zone_count = insert_imported_zone_rules(db, parsed.zone_rules, now).await?;
+    let docker_access = std::mem::take(&mut parsed.docker_access_between_them);
+    let zone_rules = std::mem::take(&mut parsed.zone_rules);
+    upsert_imported_settings(db, parsed, now).await?;
+    let docker_inter_count = insert_imported_docker_rules(db, &docker_access, now).await?;
+    let zone_count = insert_imported_zone_rules(db, zone_rules, now).await?;
     upsert_imported_special_rules(db, &special_raw, now).await?;
     let bl_count = insert_imported_blocklists(db, &get_list_raw, now).await?;
 
@@ -347,7 +349,7 @@ pub struct ParsedFirewallSettings {
 }
 
 fn extract_quoted_items(raw: &str) -> Vec<String> {
-    let Ok(re) = Regex::new(r#""([^"]*)""#) else {
+    let Some(re) = QUOTED_ITEM_RE.as_ref() else {
         return Vec::new();
     };
     re.captures_iter(raw)
@@ -392,23 +394,13 @@ const ZONE_MAPPINGS: &[(&str, &str, &str)] = &[
     ("openDockerUDP=(", "open", "DockerUDP"),
 ];
 
-fn apply_parsed_settings_line(
-    out: &mut ParsedFirewallSettings,
-    code_part: &str,
-    assoc_re: Option<&Regex>,
-) {
+fn apply_parsed_settings_line(out: &mut ParsedFirewallSettings, code_part: &str) {
     if let Some(rest) = code_part.strip_prefix("mainInter=") {
         rest.trim_matches('"').clone_into(&mut out.main_inter);
-    } else if code_part.contains("INTEROut=(") {
-        out.inter_out = extract_quoted_items(code_part);
-    } else if code_part.contains("interfaceToGoOutSide=(") {
-        out.interface_to_go_outside = extract_quoted_items(code_part);
-    } else if code_part.contains("internInterfaceHaveAccessAsLocal=(") {
-        out.intern_interface_have_access_as_local = extract_quoted_items(code_part);
-    } else if code_part.contains("interfaceLocal=(") {
-        out.interface_local = extract_quoted_items(code_part);
-    } else if code_part.contains("interfaceWithDHCP=(") {
-        if let Some(re) = assoc_re {
+        return;
+    }
+    if code_part.contains("interfaceWithDHCP=(") {
+        if let Some(re) = ASSOC_DHCP_RE.as_ref() {
             for cap in re.captures_iter(code_part) {
                 if let (Some(k), Some(v)) = (cap.get(1), cap.get(2)) {
                     out.interface_with_dhcp
@@ -416,40 +408,58 @@ fn apply_parsed_settings_line(
                 }
             }
         }
-    } else if code_part.contains("interfaceWithNoRules=(") {
-        out.interface_with_no_rules = extract_quoted_items(code_part);
-    } else if code_part.contains("dockerNetworkWithInternetAccess=(") {
-        out.docker_network_with_internet_access = extract_quoted_items(code_part);
-    } else if code_part.contains("dockerNetworkWithAccess=(") {
-        out.docker_network_with_access = extract_quoted_items(code_part);
-    } else if code_part.contains("dockerAccessBetweenThem=(") {
-        out.docker_access_between_them = extract_quoted_items(code_part);
-    } else if code_part.contains("IPAutor=(") {
-        out.ip_autor = extract_quoted_items(code_part);
-    } else if code_part.contains("IPAutorDnatPortTCP=(") {
-        out.ip_autor_dnat_port_tcp = extract_quoted_items(code_part);
-    } else if code_part.contains("IPAutorDnatPortUDP=(") {
-        out.ip_autor_dnat_port_udp = extract_quoted_items(code_part);
-    } else if code_part.contains("countryOpenPort=") {
-        if let Some(first) = extract_quoted_items(code_part).into_iter().next() {
-            out.country_open_port = first;
+        return;
+    }
+    let array_fields: [(&str, &mut Vec<String>); 11] = [
+        ("INTEROut=(", &mut out.inter_out),
+        ("interfaceToGoOutSide=(", &mut out.interface_to_go_outside),
+        (
+            "internInterfaceHaveAccessAsLocal=(",
+            &mut out.intern_interface_have_access_as_local,
+        ),
+        ("interfaceLocal=(", &mut out.interface_local),
+        ("interfaceWithNoRules=(", &mut out.interface_with_no_rules),
+        (
+            "dockerNetworkWithInternetAccess=(",
+            &mut out.docker_network_with_internet_access,
+        ),
+        (
+            "dockerNetworkWithAccess=(",
+            &mut out.docker_network_with_access,
+        ),
+        (
+            "dockerAccessBetweenThem=(",
+            &mut out.docker_access_between_them,
+        ),
+        ("IPAutor=(", &mut out.ip_autor),
+        ("IPAutorDnatPortTCP=(", &mut out.ip_autor_dnat_port_tcp),
+        ("IPAutorDnatPortUDP=(", &mut out.ip_autor_dnat_port_udp),
+    ];
+    for (needle, target) in array_fields {
+        if code_part.contains(needle) {
+            *target = extract_quoted_items(code_part);
+            return;
         }
-    } else if code_part.contains("blockedCountry=") {
-        if let Some(first) = extract_quoted_items(code_part).into_iter().next() {
-            out.blocked_country = first;
-        }
-    } else if code_part.contains("blockedCountry2=") {
-        if let Some(first) = extract_quoted_items(code_part).into_iter().next() {
-            out.blocked_country_2 = first;
-        }
-    } else {
-        for &(prefix, zone, kind) in ZONE_MAPPINGS {
-            if code_part.contains(prefix) {
-                for val in extract_quoted_items(code_part) {
-                    out.zone_rules.push((zone.to_owned(), kind.to_owned(), val));
-                }
-                break;
+    }
+    let country_fields: [(&str, &mut String); 3] = [
+        ("countryOpenPort=", &mut out.country_open_port),
+        ("blockedCountry=", &mut out.blocked_country),
+        ("blockedCountry2=", &mut out.blocked_country_2),
+    ];
+    for (needle, target) in country_fields {
+        if code_part.contains(needle) {
+            if let Some(first) = extract_quoted_items(code_part).into_iter().next() {
+                *target = first;
             }
+            return;
+        }
+    }
+    for &(prefix, zone, kind) in ZONE_MAPPINGS {
+        if code_part.contains(prefix) {
+            for val in extract_quoted_items(code_part) {
+                out.zone_rules.push((zone.to_owned(), kind.to_owned(), val));
+            }
+            break;
         }
     }
 }
@@ -463,8 +473,6 @@ pub fn parse_firewall_settings(content: &str) -> ParsedFirewallSettings {
         ..Default::default()
     };
 
-    let assoc_re = Regex::new(r#"\["([^"]+)"\]=(\d+)"#).ok();
-
     for raw_line in content.lines() {
         let line = raw_line.trim();
         if line.is_empty() || line.starts_with('#') {
@@ -472,11 +480,30 @@ pub fn parse_firewall_settings(content: &str) -> ParsedFirewallSettings {
         }
         // Strip inline comment after closing parenthesis or quote
         let code_part = line.split(" #").next().unwrap_or(line).trim();
-        apply_parsed_settings_line(&mut out, code_part, assoc_re.as_ref());
+        apply_parsed_settings_line(&mut out, code_part);
     }
 
     out
 }
+
+const DOCKER_INSPECT_REPLACEMENTS: &[(&str, &str)] = &[
+    (
+        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.ext.IPAddress }}" traefik)"#,
+        r#"$(get_container_ipv4_on_network "traefik" "ext")"#,
+    ),
+    (
+        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.ext.IPAddress }}" plexmediaserver)"#,
+        r#"$(get_container_ipv4_on_network "plexmediaserver" "ext")"#,
+    ),
+    (
+        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.ext.GlobalIPv6Address }}" plexmediaserver)"#,
+        r#"$(get_container_ipv6_on_network "plexmediaserver" "ext")"#,
+    ),
+    (
+        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.pihole.IPAddress }}" pihole)"#,
+        r#"$(get_container_ipv4_on_network "pihole" "pihole")"#,
+    ),
+];
 
 /// Refactors `firewall.rules.special` to replace manual `docker container inspect` calls
 /// in `add_cloud`, `add_plex`, and `add_pihole` with the generic helper functions from
@@ -487,22 +514,9 @@ pub fn refactor_special_rules_script(raw: &str) -> String {
         return "#! /bin/bash\n\nsource /etc/firewall/firewall.tools\nsource /etc/firewall/firewall.settings\n\nwait\nexit 0\n".to_owned();
     }
     let mut out = raw.to_owned();
-    out = out.replace(
-        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.ext.IPAddress }}" traefik)"#,
-        r#"$(get_container_ipv4_on_network "traefik" "ext")"#,
-    );
-    out = out.replace(
-        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.ext.IPAddress }}" plexmediaserver)"#,
-        r#"$(get_container_ipv4_on_network "plexmediaserver" "ext")"#,
-    );
-    out = out.replace(
-        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.ext.GlobalIPv6Address }}" plexmediaserver)"#,
-        r#"$(get_container_ipv6_on_network "plexmediaserver" "ext")"#,
-    );
-    out = out.replace(
-        r#"$(${DOCKER} container inspect -f "{{ .NetworkSettings.Networks.pihole.IPAddress }}" pihole)"#,
-        r#"$(get_container_ipv4_on_network "pihole" "pihole")"#,
-    );
+    for &(from, to) in DOCKER_INSPECT_REPLACEMENTS {
+        out = out.replace(from, to);
+    }
     out
 }
 
@@ -511,7 +525,7 @@ pub fn refactor_special_rules_script(raw: &str) -> String {
 #[must_use]
 pub fn parse_get_list_feeds(raw: &str) -> Vec<(String, String, bool)> {
     let mut feeds = Vec::new();
-    let Ok(re) = Regex::new(r#"^(#?)\s*generate_list\s+"([^"]+)"\s+"([^"]+)""#) else {
+    let Some(re) = GET_LIST_RE.as_ref() else {
         return feeds;
     };
     for line in raw.lines() {

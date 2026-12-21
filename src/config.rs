@@ -18,6 +18,13 @@ pub const INITIAL_MASTER_KEY_ENV: &str = "INITIAL_MASTER_KEY";
 /// Environment variable for initial Master HMAC signing secret.
 pub const INITIAL_MASTER_SIGNING_SECRET_ENV: &str = "INITIAL_MASTER_SIGNING_SECRET";
 
+fn read_nonempty_secret_file(path: &std::path::Path) -> Option<String> {
+    std::fs::read_to_string(path).ok().and_then(|content| {
+        let trimmed = content.trim();
+        (!trimmed.is_empty()).then(|| trimmed.to_owned())
+    })
+}
+
 /// Reads a secret using an explicit environment-lookup closure and secrets directory.
 #[must_use]
 pub fn get_secret_from<F>(
@@ -31,26 +38,22 @@ where
     if let Some(file_path) = lookup_env(&format!("{var_name}_FILE")) {
         let trimmed = file_path.trim();
         if !trimmed.is_empty()
-            && let Ok(content) = std::fs::read_to_string(trimmed)
+            && let Some(secret) = read_nonempty_secret_file(std::path::Path::new(trimmed))
         {
-            let trimmed_content = content.trim().to_owned();
-            if !trimmed_content.is_empty() {
-                return Some(trimmed_content);
-            }
+            return Some(secret);
         }
     }
 
-    let default_path = secrets_dir.join(var_name.to_ascii_lowercase());
-    if let Ok(content) = std::fs::read_to_string(&default_path) {
-        let trimmed_content = content.trim().to_owned();
-        if !trimmed_content.is_empty() {
-            return Some(trimmed_content);
-        }
+    if let Some(secret) =
+        read_nonempty_secret_file(&secrets_dir.join(var_name.to_ascii_lowercase()))
+    {
+        return Some(secret);
     }
 
-    lookup_env(var_name)
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
+    lookup_env(var_name).and_then(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    })
 }
 
 /// Reads a secret from an environment variable pointing to a file (`_FILE`),

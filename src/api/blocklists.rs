@@ -18,7 +18,7 @@ use crate::api::audit::record_audit;
 use crate::entities::{api_key, fw_blocklist};
 use crate::error::AppError;
 use crate::extract::{StrictJson, StrictPath};
-use crate::generator::render_get_list;
+use crate::generator::render_get_list_refs;
 use crate::input_validation::{
     resolve_safe_blocklist_addrs, validate_blocklist_host_ssrf, validate_docker_name,
     validate_http_url,
@@ -126,6 +126,30 @@ fn validate_blocklist_inputs(
     Ok((trimmed_name, trimmed_url))
 }
 
+fn trim_nonempty(opt: Option<String>) -> Option<String> {
+    opt.and_then(|s| {
+        let t = s.trim();
+        (!t.is_empty()).then(|| t.to_owned())
+    })
+}
+
+async fn ensure_unique_blocklist_name(
+    db: &sea_orm::DatabaseConnection,
+    name: &str,
+) -> Result<(), AppError> {
+    if fw_blocklist::Entity::find()
+        .filter(fw_blocklist::Column::Name.eq(name))
+        .one(db)
+        .await?
+        .is_some()
+    {
+        return Err(AppError::Conflict(format!(
+            "A blocklist named '{name}' already exists"
+        )));
+    }
+    Ok(())
+}
+
 /// `GET /api/firewall/blocklists` — List all blocklists and preview `firewall.get.list`.
 ///
 /// # Errors
@@ -141,9 +165,7 @@ pub async fn list_blocklists(
         .all(&state.db)
         .await?;
 
-    let enabled_only: Vec<fw_blocklist::Model> =
-        models.iter().filter(|m| m.enabled).cloned().collect();
-    let script_preview = render_get_list(&enabled_only)?;
+    let script_preview = render_get_list_refs(models.iter().filter(|m| m.enabled))?;
     let items = models.into_iter().map(BlocklistResponse::from).collect();
 
     Ok(Json(BlocklistsOverviewResponse {
@@ -165,37 +187,25 @@ pub async fn create_blocklist(
     ensure_can_manage_blocklists(&caller)?;
     let (name, url) =
         validate_blocklist_inputs(&payload.name, &payload.url, state.allow_private_urls)?;
-
-    if fw_blocklist::Entity::find()
-        .filter(fw_blocklist::Column::Name.eq(&name))
-        .one(&state.db)
-        .await?
-        .is_some()
-    {
-        return Err(AppError::Conflict(format!(
-            "A blocklist named '{name}' already exists"
-        )));
-    }
+    ensure_unique_blocklist_name(&state.db, &name).await?;
 
     let now = OffsetDateTime::now_utc();
     let id = Uuid::new_v4();
-    let model = fw_blocklist::ActiveModel {
+    let inserted = fw_blocklist::ActiveModel {
         id: Set(id),
-        name: Set(name.clone()),
-        url: Set(url.clone()),
+        name: Set(name),
+        url: Set(url),
         enabled: Set(payload.enabled),
-        description: Set(payload
-            .description
-            .map(|d| d.trim().to_owned())
-            .filter(|d| !d.is_empty())),
+        description: Set(trim_nonempty(payload.description)),
         last_test_ok: Set(None),
         last_test_entries: Set(None),
         last_test_at: Set(None),
         sort_order: Set(payload.sort_order),
         created_at: Set(now),
         updated_at: Set(now),
-    };
-    let inserted = model.insert(&state.db).await?;
+    }
+    .insert(&state.db)
+    .await?;
 
     record_audit(
         &state.db,
@@ -203,7 +213,10 @@ pub async fn create_blocklist(
         client_ip,
         "CREATE_BLOCKLIST",
         Some(id.to_string()),
-        Some(format!("Added blocklist '{name}' ({url})")),
+        Some(format!(
+            "Added blocklist '{}' ({})",
+            inserted.name, inserted.url
+        )),
     )
     .await?;
 
@@ -230,26 +243,15 @@ pub async fn update_blocklist(
         .await?
         .ok_or(AppError::NotFound)?;
 
-    if existing.name != name
-        && fw_blocklist::Entity::find()
-            .filter(fw_blocklist::Column::Name.eq(&name))
-            .one(&state.db)
-            .await?
-            .is_some()
-    {
-        return Err(AppError::Conflict(format!(
-            "A blocklist named '{name}' already exists"
-        )));
+    if existing.name != name {
+        ensure_unique_blocklist_name(&state.db, &name).await?;
     }
 
     let mut active: fw_blocklist::ActiveModel = existing.into();
-    active.name = Set(name.clone());
-    active.url = Set(url.clone());
+    active.name = Set(name);
+    active.url = Set(url);
     active.enabled = Set(payload.enabled);
-    active.description = Set(payload
-        .description
-        .map(|d| d.trim().to_owned())
-        .filter(|d| !d.is_empty()));
+    active.description = Set(trim_nonempty(payload.description));
     active.sort_order = Set(payload.sort_order);
     active.updated_at = Set(OffsetDateTime::now_utc());
 
@@ -262,8 +264,8 @@ pub async fn update_blocklist(
         "UPDATE_BLOCKLIST",
         Some(id.to_string()),
         Some(format!(
-            "Updated blocklist '{name}' ({url}, enabled={})",
-            updated.enabled
+            "Updated blocklist '{}' ({}, enabled={})",
+            updated.name, updated.url, updated.enabled
         )),
     )
     .await?;
@@ -333,6 +335,10 @@ pub struct BlocklistTestResponse {
     pub message: String,
 }
 
+/// Maximum upstream blocklist feed response body size accepted during live testing (8 MiB).
+pub const MAX_BLOCKLIST_BODY_BYTES: usize = 8 * 1024 * 1024;
+const MAX_BLOCKLIST_BODY_BYTES_U64: u64 = 8 * 1024 * 1024;
+
 fn parse_ip_or_cidr_token(line: &str) -> Option<IpNet> {
     // Strip trailing comments (`; ...` or `# ...`) used by Spamhaus DROP/EDROP and similar feeds
     let before_comment = line.split([';', '#']).next().map_or("", str::trim);
@@ -343,6 +349,36 @@ fn parse_ip_or_cidr_token(line: &str) -> Option<IpNet> {
         .parse::<IpNet>()
         .ok()
         .or_else(|| before_comment.parse::<IpAddr>().ok().map(IpNet::from))
+}
+
+async fn read_bounded_body(mut response: reqwest::Response) -> Result<String, AppError> {
+    let initial_cap = if let Some(content_length) = response.content_length() {
+        if content_length > MAX_BLOCKLIST_BODY_BYTES_U64 {
+            return Err(AppError::Upstream(format!(
+                "Upstream blocklist feed Content-Length ({content_length} bytes) exceeds maximum allowed {MAX_BLOCKLIST_BODY_BYTES} bytes"
+            )));
+        }
+        usize::try_from(content_length).unwrap_or(0)
+    } else {
+        0
+    };
+
+    let mut buf = Vec::with_capacity(initial_cap);
+    while let Some(chunk) = response
+        .chunk()
+        .await
+        .map_err(|e| AppError::Upstream(format!("Failed reading body: {e}")))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_BLOCKLIST_BODY_BYTES {
+            return Err(AppError::Upstream(format!(
+                "Upstream blocklist feed body exceeds maximum allowed {MAX_BLOCKLIST_BODY_BYTES} bytes"
+            )));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+
+    Ok(String::from_utf8(buf)
+        .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned()))
 }
 
 /// `POST /api/firewall/blocklists/{id}/test` — Fetch the blocklist URL and verify that it returns
@@ -382,10 +418,7 @@ pub async fn test_blocklist(
         .map_err(|e| AppError::Upstream(format!("Failed fetching {}: {e}", existing.url)))?;
 
     let status_code = response.status().as_u16();
-    let body = response
-        .text()
-        .await
-        .map_err(|e| AppError::Upstream(format!("Failed reading body: {e}")))?;
+    let body = read_bounded_body(response).await?;
 
     let mut valid_ipv4_count = 0usize;
     let mut valid_ipv6_count = 0usize;
@@ -423,12 +456,12 @@ pub async fn test_blocklist(
     };
 
     let now = OffsetDateTime::now_utc();
-    let mut active: fw_blocklist::ActiveModel = existing.clone().into();
+    let mut active: fw_blocklist::ActiveModel = existing.into();
     active.last_test_ok = Set(Some(valid));
     active.last_test_entries = Set(Some(i32::try_from(total_valid).unwrap_or(i32::MAX)));
     active.last_test_at = Set(Some(now));
     active.updated_at = Set(now);
-    let _ = active.update(&state.db).await?;
+    let updated = active.update(&state.db).await?;
 
     record_audit(
         &state.db,
@@ -436,14 +469,14 @@ pub async fn test_blocklist(
         client_ip,
         "TEST_BLOCKLIST",
         Some(id.to_string()),
-        Some(format!("{}: {message}", existing.name)),
+        Some(format!("{}: {message}", updated.name)),
     )
     .await?;
 
     Ok(Json(BlocklistTestResponse {
-        id: existing.id,
-        name: existing.name,
-        url: existing.url,
+        id: updated.id,
+        name: updated.name,
+        url: updated.url,
         valid,
         status_code,
         valid_ipv4_count,

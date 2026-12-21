@@ -160,6 +160,43 @@ struct ScopeGrantSet {
     deploy_and_reload: ScopeAccess,
 }
 
+fn ensure_can_manage_keys(caller: &api_key::Model) -> Result<(), AppError> {
+    if caller.is_master || caller.can_manage_keys.is_granted() {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(
+            "Missing can_manage_keys permission".to_owned(),
+        ))
+    }
+}
+
+fn hash_key_with_prefix(raw_key: &str) -> (String, String) {
+    let mut hasher = Sha256::new();
+    hasher.update(raw_key.as_bytes());
+    let key_hash = hex::encode(hasher.finalize());
+    let prefix: String = raw_key.chars().take(8).collect();
+    (key_hash, prefix)
+}
+
+async fn load_sub_key_for_mutation(
+    db: &sea_orm::DatabaseConnection,
+    caller: &api_key::Model,
+    id: Uuid,
+    master_forbidden_msg: &str,
+) -> Result<api_key::Model, AppError> {
+    let target = ApiKey::find_by_id(id)
+        .one(db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    if !caller.is_master && target.parent_key_id != Some(caller.id) {
+        return Err(AppError::NotFound);
+    }
+    if target.is_master {
+        return Err(AppError::Forbidden(master_forbidden_msg.to_owned()));
+    }
+    Ok(target)
+}
+
 fn validate_bound_ips(raw: Option<&str>) -> Result<Option<String>, AppError> {
     let Some(raw) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
         return Ok(None);
@@ -249,11 +286,7 @@ pub async fn create_api_key(
     Extension(client_ip): Extension<ClientIp>,
     StrictJson(payload): StrictJson<CreateApiKeyRequest>,
 ) -> Result<(StatusCode, Json<CreatedApiKeyResponse>), AppError> {
-    if !caller.is_master && !caller.can_manage_keys.is_granted() {
-        return Err(AppError::Forbidden(
-            "Missing can_manage_keys permission".to_owned(),
-        ));
-    }
+    ensure_can_manage_keys(&caller)?;
     let name = payload.name.trim().to_owned();
     if name.is_empty() {
         return Err(AppError::InvalidInput(
@@ -274,20 +307,17 @@ pub async fn create_api_key(
 
     let raw_key = generate_signing_secret();
     let raw_secret = generate_signing_secret();
-    let mut hasher = Sha256::new();
-    hasher.update(raw_key.as_bytes());
-    let key_hash = hex::encode(hasher.finalize());
-    let prefix: String = raw_key.chars().take(8).collect();
+    let (key_hash, prefix) = hash_key_with_prefix(&raw_key);
     let sealed_secret = state.cipher.seal(&raw_secret)?;
 
     let id = Uuid::new_v4();
     let now = OffsetDateTime::now_utc();
-    let model = api_key::ActiveModel {
+    let inserted = api_key::ActiveModel {
         id: Set(id),
-        name: Set(name.clone()),
+        name: Set(name),
         key_hash: Set(key_hash),
         signing_secret: Set(Some(sealed_secret)),
-        prefix: Set(prefix.clone()),
+        prefix: Set(prefix),
         is_master: Set(false),
         can_manage_keys: Set(payload.can_manage_keys),
         can_manage_settings: Set(payload.can_manage_settings),
@@ -295,11 +325,12 @@ pub async fn create_api_key(
         can_manage_blocklists: Set(payload.can_manage_blocklists),
         can_deploy_and_reload: Set(payload.can_deploy_and_reload),
         parent_key_id: Set(Some(caller.id)),
-        bound_ips: Set(bound_ips.clone()),
+        bound_ips: Set(bound_ips),
         created_at: Set(now),
         updated_at: Set(now),
-    };
-    model.insert(&state.db).await?;
+    }
+    .insert(&state.db)
+    .await?;
 
     record_audit(
         &state.db,
@@ -307,7 +338,10 @@ pub async fn create_api_key(
         client_ip,
         "CREATE_KEY",
         Some(id.to_string()),
-        Some(format!("Created API key '{name}' (prefix={prefix})")),
+        Some(format!(
+            "Created API key '{}' (prefix={})",
+            inserted.name, inserted.prefix
+        )),
     )
     .await?;
 
@@ -315,16 +349,16 @@ pub async fn create_api_key(
         StatusCode::CREATED,
         Json(CreatedApiKeyResponse {
             id,
-            name,
-            prefix,
+            name: inserted.name,
+            prefix: inserted.prefix,
             raw_key,
             signing_secret: raw_secret,
-            can_manage_keys: payload.can_manage_keys,
-            can_manage_settings: payload.can_manage_settings,
-            can_manage_special_rules: payload.can_manage_special_rules,
-            can_manage_blocklists: payload.can_manage_blocklists,
-            can_deploy_and_reload: payload.can_deploy_and_reload,
-            bound_ips,
+            can_manage_keys: inserted.can_manage_keys,
+            can_manage_settings: inserted.can_manage_settings,
+            can_manage_special_rules: inserted.can_manage_special_rules,
+            can_manage_blocklists: inserted.can_manage_blocklists,
+            can_deploy_and_reload: inserted.can_deploy_and_reload,
+            bound_ips: inserted.bound_ips,
         }),
     ))
 }
@@ -340,11 +374,7 @@ pub async fn update_api_key(
     StrictPath(id): StrictPath<Uuid>,
     StrictJson(payload): StrictJson<UpdateApiKeyRequest>,
 ) -> Result<Json<ApiKeyResponse>, AppError> {
-    if !caller.is_master && !caller.can_manage_keys.is_granted() {
-        return Err(AppError::Forbidden(
-            "Missing can_manage_keys permission".to_owned(),
-        ));
-    }
+    ensure_can_manage_keys(&caller)?;
 
     let target = ApiKey::find_by_id(id)
         .one(&state.db)
@@ -368,7 +398,7 @@ pub async fn update_api_key(
         }
         let bound_ips = validate_bound_ips(payload.bound_ips.as_deref())?;
         let mut active: api_key::ActiveModel = target.into();
-        active.bound_ips = Set(bound_ips.clone());
+        active.bound_ips = Set(bound_ips);
         active.updated_at = Set(OffsetDateTime::now_utc());
         let updated = active.update(&state.db).await?;
         record_audit(
@@ -377,7 +407,10 @@ pub async fn update_api_key(
             client_ip,
             "UPDATE_KEY",
             Some(id.to_string()),
-            Some(format!("Updated Master key bound_ips to {bound_ips:?}")),
+            Some(format!(
+                "Updated Master key bound_ips to {:?}",
+                updated.bound_ips
+            )),
         )
         .await?;
         return Ok(Json(ApiKeyResponse::from(updated)));
@@ -451,27 +484,11 @@ pub async fn delete_api_key(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<StatusCode, AppError> {
-    if !caller.is_master && !caller.can_manage_keys.is_granted() {
-        return Err(AppError::Forbidden(
-            "Missing can_manage_keys permission".to_owned(),
-        ));
-    }
+    ensure_can_manage_keys(&caller)?;
+    let target =
+        load_sub_key_for_mutation(&state.db, &caller, id, "The Master key cannot be deleted")
+            .await?;
 
-    let target = ApiKey::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    if target.is_master {
-        return Err(AppError::Forbidden(
-            "The Master key cannot be deleted".to_owned(),
-        ));
-    }
-    if !caller.is_master && target.parent_key_id != Some(caller.id) {
-        return Err(AppError::NotFound);
-    }
-
-    let name = target.name.clone();
     ApiKey::delete_by_id(id).exec(&state.db).await?;
 
     record_audit(
@@ -480,7 +497,7 @@ pub async fn delete_api_key(
         client_ip,
         "DELETE_KEY",
         Some(id.to_string()),
-        Some(format!("Deleted API key '{name}'")),
+        Some(format!("Deleted API key '{}'", target.name)),
     )
     .await?;
 
@@ -497,35 +514,21 @@ pub async fn rotate_api_key(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    if !caller.is_master && !caller.can_manage_keys.is_granted() {
-        return Err(AppError::Forbidden(
-            "Missing can_manage_keys permission".to_owned(),
-        ));
-    }
-
-    let target = ApiKey::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    if target.is_master {
-        return Err(AppError::Forbidden(
-            "The Master key cannot be rotated via the API".to_owned(),
-        ));
-    }
-    if !caller.is_master && target.parent_key_id != Some(caller.id) {
-        return Err(AppError::NotFound);
-    }
+    ensure_can_manage_keys(&caller)?;
+    let target = load_sub_key_for_mutation(
+        &state.db,
+        &caller,
+        id,
+        "The Master key cannot be rotated via the API",
+    )
+    .await?;
 
     let raw_key = generate_signing_secret();
-    let mut hasher = Sha256::new();
-    hasher.update(raw_key.as_bytes());
-    let key_hash = hex::encode(hasher.finalize());
-    let prefix: String = raw_key.chars().take(8).collect();
+    let (key_hash, prefix) = hash_key_with_prefix(&raw_key);
 
     let mut active: api_key::ActiveModel = target.into();
     active.key_hash = Set(key_hash);
-    active.prefix = Set(prefix.clone());
+    active.prefix = Set(prefix);
     active.updated_at = Set(OffsetDateTime::now_utc());
     let updated = active.update(&state.db).await?;
 
@@ -536,15 +539,15 @@ pub async fn rotate_api_key(
         "ROTATE_KEY",
         Some(id.to_string()),
         Some(format!(
-            "Rotated API key '{}' (new prefix={prefix})",
-            updated.name
+            "Rotated API key '{}' (new prefix={})",
+            updated.name, updated.prefix
         )),
     )
     .await?;
 
     Ok(Json(serde_json::json!({
         "id": updated.id,
-        "prefix": prefix,
+        "prefix": updated.prefix,
         "raw_key": raw_key,
         "plaintext_key": raw_key,
     })))
@@ -560,25 +563,14 @@ pub async fn rotate_signing_secret(
     Extension(client_ip): Extension<ClientIp>,
     StrictPath(id): StrictPath<Uuid>,
 ) -> Result<Json<serde_json::Value>, AppError> {
-    if !caller.is_master && !caller.can_manage_keys.is_granted() {
-        return Err(AppError::Forbidden(
-            "Missing can_manage_keys permission".to_owned(),
-        ));
-    }
-
-    let target = ApiKey::find_by_id(id)
-        .one(&state.db)
-        .await?
-        .ok_or(AppError::NotFound)?;
-
-    if target.is_master {
-        return Err(AppError::Forbidden(
-            "The Master key signing secret cannot be rotated via the API".to_owned(),
-        ));
-    }
-    if !caller.is_master && target.parent_key_id != Some(caller.id) {
-        return Err(AppError::NotFound);
-    }
+    ensure_can_manage_keys(&caller)?;
+    let target = load_sub_key_for_mutation(
+        &state.db,
+        &caller,
+        id,
+        "The Master key signing secret cannot be rotated via the API",
+    )
+    .await?;
 
     let raw_secret = generate_signing_secret();
     let sealed_secret = state.cipher.seal(&raw_secret)?;

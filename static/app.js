@@ -115,26 +115,112 @@ function normalizeSigningBase(rawOverride) {
   return s;
 }
 
+const USED_TS_STORAGE_KEY = "simply_fw_rules_manager_used_ts_v1";
+const TS_LOOKBACK_SECS = 280;
+const TS_JITTER_SECS = 240;
+const TS_STEP_PRIME = 31;
+
+function randomInt(maxExclusive) {
+  if (maxExclusive <= 1) return 0;
+  if (globalThis.crypto && globalThis.crypto.getRandomValues) {
+    const arr = new Uint32Array(1);
+    globalThis.crypto.getRandomValues(arr);
+    return arr[0] % maxExclusive;
+  }
+  return Math.floor(Math.random() * maxExclusive);
+}
+
+function usedTsBucket(apiKey, sigKey) {
+  const bytes = new TextEncoder().encode(`${apiKey}\n${sigKey}`);
+  const digest = sha256Bytes(bytes);
+  return Array.from(digest.slice(0, 8), (b) => b.toString(16).padStart(2, "0")).join("");
+}
+
+function loadPrunedUsedTsStore(minTs, maxTs) {
+  try {
+    const raw = localStorage.getItem(USED_TS_STORAGE_KEY);
+    if (!raw) return {};
+    const parsed = JSON.parse(raw);
+    if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) return {};
+    const cleaned = {};
+    for (const [bucket, list] of Object.entries(parsed)) {
+      if (!Array.isArray(list)) continue;
+      const valid = list.filter((ts) => Number.isInteger(ts) && ts >= minTs && ts <= maxTs);
+      if (valid.length > 0) cleaned[bucket] = valid;
+    }
+    return cleaned;
+  } catch {
+    return {};
+  }
+}
+
+function saveUsedTsStore(store) {
+  try {
+    const entries = Object.entries(store);
+    const bounded = entries.length > 64 ? Object.fromEntries(entries.slice(entries.length - 64)) : store;
+    localStorage.setItem(USED_TS_STORAGE_KEY, JSON.stringify(bounded));
+  } catch {
+    // Ignore storage quota / private mode errors
+  }
+}
+
 class ApiClient {
   constructor(apiKey, signingSecret, apiBaseOverride) {
     this.apiKey = apiKey;
     this.signingSecret = signingSecret;
     this.requestBase = detectMountPrefix();
     this.signingBase = normalizeSigningBase(apiBaseOverride);
-    this._lastTsByKey = new Map();
+    this._usedTsByKey = new Map();
+    this._sessionOffset = randomInt(TS_JITTER_SECS + 1);
+  }
+
+  _nextTimestamp(sigKey) {
+    const wallSec = Math.floor(Date.now() / 1000);
+    const minTs = wallSec - TS_LOOKBACK_SECS;
+    const span = TS_LOOKBACK_SECS + 1;
+
+    for (const [key, set] of this._usedTsByKey.entries()) {
+      for (const existingTs of set) {
+        if (existingTs < minTs || existingTs > wallSec) {
+          set.delete(existingTs);
+        }
+      }
+      if (set.size === 0) this._usedTsByKey.delete(key);
+    }
+
+    let used = this._usedTsByKey.get(sigKey);
+    if (!used) {
+      used = new Set();
+      this._usedTsByKey.set(sigKey, used);
+    }
+
+    const bucket = usedTsBucket(this.apiKey, sigKey);
+    const store = loadPrunedUsedTsStore(minTs, wallSec);
+    if (Array.isArray(store[bucket])) {
+      for (const prevTs of store[bucket]) {
+        used.add(prevTs);
+      }
+    }
+
+    let ts = wallSec - (this._sessionOffset % span);
+    for (let attempt = 0; attempt < span; attempt++) {
+      const candidate = wallSec - ((this._sessionOffset + attempt * TS_STEP_PRIME) % span);
+      if (!used.has(candidate)) {
+        ts = candidate;
+        break;
+      }
+    }
+
+    used.add(ts);
+    store[bucket] = Array.from(used);
+    saveUsedTsStore(store);
+    return ts;
   }
 
   async request(method, path, bodyObj, isRetry = false) {
     const body = bodyObj === undefined ? "" : JSON.stringify(bodyObj);
-    let nowSec = Math.floor(Date.now() / 1000);
     const sigKey = `${method}\n${this.signingBase}${path}\n${body}`;
-    const prevSec = this._lastTsByKey.get(sigKey);
-    if (prevSec !== undefined && nowSec <= prevSec) {
-      nowSec = prevSec + 1;
-    }
-    this._lastTsByKey.set(sigKey, nowSec);
-
-    const timestamp = String(nowSec);
+    const timestamp = String(this._nextTimestamp(sigKey));
     const canonical = `${method}\n${this.signingBase}${path}\n${timestamp}\n${body}`;
     const sigHex = await hmacSha256Hex(this.signingSecret, canonical);
 
@@ -185,7 +271,94 @@ let me = null;
 let activeTab = "settings";
 let cachedDockerDiscovery = null;
 let cachedSettings = null;
+let cachedZoneRules = [];
+let cachedDockerRules = [];
+let cachedBlocklistsData = { items: [], script_preview: "" };
+let cachedSpecialRulesData = null;
+let cachedKeys = [];
 let zoneFilterState = "";
+
+function setVal(id, value) {
+  const el = document.getElementById(id);
+  if (el) el.value = value ?? "";
+}
+
+function getTrimmed(id) {
+  return (document.getElementById(id)?.value || "").trim();
+}
+
+function showLoginError(message) {
+  const errEl = document.getElementById("login-error");
+  if (!errEl) return;
+  errEl.textContent = message || "";
+  errEl.classList.toggle("hidden", !message);
+}
+
+async function submitAndRefresh({ action, successMessage, errorPrefix = "Erreur: ", close, refresh, onSuccess }) {
+  try {
+    const result = await action();
+    if (successMessage) toast(successMessage, "success");
+    if (close) close();
+    if (refresh) await refresh();
+    if (onSuccess) onSuccess(result);
+    return result;
+  } catch (err) {
+    toast(errorPrefix + err.message, "error");
+    return null;
+  }
+}
+
+function bindEntityModalForm(formId, { endpoint, existing, buildPayload, successMessage, close, refresh }) {
+  document.getElementById(formId)?.addEventListener("submit", (e) => {
+    e.preventDefault();
+    const payload = buildPayload();
+    submitAndRefresh({
+      action: () => (existing ? client.put(`${endpoint}/${existing.id}`, payload) : client.post(endpoint, payload)),
+      successMessage,
+      close,
+      refresh,
+    });
+  });
+}
+
+function ensurePanelShell(panel, permKey, buildHtml) {
+  if (panel.dataset.permKey === permKey && panel.firstElementChild) return false;
+  panel.innerHTML = buildHtml();
+  panel.dataset.permKey = permKey;
+  return true;
+}
+
+function bindPanelDelegation(panel, { onClick, onSubmit, onInput, onChange, onKeydown }) {
+  if (!panel || panel.dataset.delegated) return;
+  panel.dataset.delegated = "1";
+  if (onClick) panel.addEventListener("click", onClick);
+  if (onSubmit) panel.addEventListener("submit", onSubmit);
+  if (onInput) panel.addEventListener("input", onInput);
+  if (onChange) panel.addEventListener("change", onChange);
+  if (onKeydown) panel.addEventListener("keydown", onKeydown);
+}
+
+function renderToggleBadge(enabled, canEdit, dataAttr, id) {
+  if (canEdit) {
+    return `<button type="button" class="badge badge-toggle ${enabled ? "badge-running" : "badge-stopped"}" ${dataAttr}="${escapeHtml(id)}" title="Cliquer pour activer/désactiver en 1 clic">${enabled ? "OUI" : "NON"}</button>`;
+  }
+  return `<span class="badge ${enabled ? "badge-running" : "badge-stopped"}">${enabled ? "OUI" : "NON"}</span>`;
+}
+
+function updateDockerDatalists(containersId, networksId, docker) {
+  const cEl = document.getElementById(containersId);
+  if (cEl) {
+    cEl.innerHTML = (docker.containers || [])
+      .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)} (${escapeHtml(c.state)})</option>`)
+      .join("");
+  }
+  const nEl = document.getElementById(networksId);
+  if (nEl) {
+    nEl.innerHTML = (docker.networks || [])
+      .map((n) => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)}</option>`)
+      .join("");
+  }
+}
 
 function escapeHtml(str) {
   return String(str ?? "")
@@ -198,10 +371,13 @@ function escapeHtml(str) {
 
 function toast(message, kind = "info") {
   const container = document.getElementById("toast-container");
+  if (!container) return;
   const el = document.createElement("div");
-  el.className = `toast toast-${kind}`;
+  el.className = `toast toast-${kind} visible`;
+  if (kind === "error") el.setAttribute("role", "alert");
   el.textContent = message;
   container.appendChild(el);
+  setTimeout(() => el.classList.remove("visible"), 4200);
   setTimeout(() => el.remove(), 4500);
 }
 
@@ -261,6 +437,66 @@ function clearSessionCredentials() {
   }
 }
 
+const TAB_ORDER = [
+  "settings",
+  "docker",
+  "special-rules",
+  "blocklists",
+  "deploy",
+  "keys",
+  "system-settings",
+  "audit-logs",
+];
+
+function canAccessTab(profile, tab) {
+  if (!profile) return false;
+  if (profile.is_master) return true;
+  switch (tab) {
+    case "settings":
+    case "docker":
+      return Boolean(profile.can_manage_settings);
+    case "special-rules":
+      return Boolean(profile.can_manage_special_rules);
+    case "blocklists":
+      return Boolean(profile.can_manage_blocklists);
+    case "deploy":
+      return Boolean(profile.can_deploy_and_reload || profile.can_manage_settings);
+    case "keys":
+      return Boolean(profile.can_manage_keys);
+    case "system-settings":
+    case "audit-logs":
+      return false;
+    default:
+      return false;
+  }
+}
+
+function firstPermittedTab(profile) {
+  return TAB_ORDER.find((tab) => canAccessTab(profile, tab)) || null;
+}
+
+function setActiveTab(tab) {
+  activeTab = tab;
+  document.querySelectorAll(".tab-btn").forEach((b) => {
+    const isMatch = b.dataset.tab === tab;
+    b.classList.toggle("active", isMatch);
+    b.setAttribute("aria-selected", isMatch ? "true" : "false");
+  });
+  document.querySelectorAll(".tab-panel").forEach((p) => {
+    p.classList.toggle("active", p.id === "tab-" + tab);
+  });
+}
+
+function syncHeaderAndTabs(profile) {
+  document.querySelectorAll(".tab-btn").forEach((btn) => {
+    btn.classList.toggle("hidden", !canAccessTab(profile, btn.dataset.tab));
+  });
+  document.getElementById("header-generate-apply-btn")?.classList.toggle(
+    "hidden",
+    !(profile?.is_master || profile?.can_deploy_and_reload)
+  );
+}
+
 function describeTier(profile) {
   if (profile.is_master) return { tier: "master", label: "MASTER", title: "The Master key: full access, unique, and pinned at startup." };
   if (profile.can_manage_keys) return { tier: "parent", label: "PARENT", title: "A Parent key: may create Daughter keys, but cannot grant global scopes (R4)." };
@@ -271,8 +507,10 @@ async function attemptSignIn(apiKey, signingSecret) {
   const apiBase = document.getElementById("login-api-base").value.trim();
   localStorage.setItem("simply_fw_rules_manager_api_base", apiBase);
 
-  client = new ApiClient(apiKey, signingSecret, apiBase);
-  me = await client.get("/api/auth/me");
+  const nextClient = new ApiClient(apiKey, signingSecret, apiBase);
+  const profile = await nextClient.get("/api/auth/me");
+  client = nextClient;
+  me = profile;
   saveSessionCredentials(apiKey, signingSecret);
 
   const tier = describeTier(me);
@@ -295,29 +533,29 @@ async function attemptSignIn(apiKey, signingSecret) {
     badge.className = `identity-pill identity-pill-${tier.tier}`;
   }
 
-  document.getElementById("keys-tab-btn")?.classList.toggle("hidden", !(me.is_master || me.can_manage_keys));
-  document.getElementById("system-settings-tab-btn")?.classList.toggle("hidden", !me.is_master);
-  document.getElementById("audit-tab-btn")?.classList.toggle("hidden", !me.is_master);
-  document.getElementById("header-generate-apply-btn")?.classList.toggle("hidden", !(me.is_master || me.can_deploy_and_reload));
+  syncHeaderAndTabs(me);
+  const initialTab = firstPermittedTab(me) || "settings";
+  setActiveTab(initialTab);
 
-  document.getElementById("login-error").classList.add("hidden");
+  showLoginError("");
+  await loadTab(activeTab);
   document.getElementById("login-screen").classList.add("hidden");
   document.getElementById("dashboard-container").classList.remove("hidden");
-
-  await loadTab(activeTab);
 }
 
 document.getElementById("login-form").addEventListener("submit", async (e) => {
   e.preventDefault();
-  const apiKey = document.getElementById("login-api-key").value.trim();
-  const signingSecret = document.getElementById("login-signing-secret").value.trim();
-  const errEl = document.getElementById("login-error");
-  errEl.classList.add("hidden");
+  const submitBtn = e.currentTarget.querySelector('button[type="submit"]');
+  const apiKey = getTrimmed("login-api-key");
+  const signingSecret = getTrimmed("login-signing-secret");
+  showLoginError("");
+  if (submitBtn) submitBtn.disabled = true;
   try {
     await attemptSignIn(apiKey, signingSecret);
   } catch (err) {
-    errEl.textContent = "Authentication failed: " + err.message;
-    errEl.classList.remove("hidden");
+    showLoginError("Authentication failed: " + err.message);
+  } finally {
+    if (submitBtn) submitBtn.disabled = false;
   }
 });
 
@@ -325,22 +563,99 @@ const onLogout = () => {
   clearSessionCredentials();
   client = null;
   me = null;
+  cachedDockerDiscovery = null;
+  cachedSettings = null;
+  cachedZoneRules = [];
+  cachedDockerRules = [];
+  cachedBlocklistsData = { items: [], script_preview: "" };
+  cachedSpecialRulesData = null;
+  cachedKeys = [];
+  currentEditingKey = null;
+  zoneFilterState = "";
+  window._zoneSearchQuery = "";
+  window._dockerSearchQuery = "";
+  window._blocklistSearchQuery = "";
+  auditFilterState = { action: "", client_ip: "", api_key: "", since: "", until: "", page: 1, limit: 50 };
+  lastAuditLogCount = 0;
+
+  ["zone-rule-modal", "docker-rule-modal", "blocklist-modal", "create-key-modal", "secret-reveal-modal"].forEach((id) => {
+    const modal = document.getElementById(id);
+    if (modal?._activeClose) {
+      modal._activeClose();
+    } else {
+      modal?.classList.add("hidden");
+    }
+  });
+
+  ["tab-settings", "tab-docker", "tab-special-rules", "tab-blocklists", "tab-deploy", "tab-keys"].forEach((id) => {
+    const panel = document.getElementById(id);
+    if (panel) {
+      panel.replaceChildren();
+      delete panel.dataset.permKey;
+    }
+  });
+
+  const sysGrid = document.getElementById("system-settings-grid");
+  if (sysGrid) {
+    sysGrid.innerHTML = '<div class="text-muted text-sm">Loading system configuration...</div>';
+  }
+  ["audit-action-filter", "audit-ip-filter", "audit-key-filter", "audit-since-filter", "audit-until-filter"].forEach((id) => {
+    setVal(id, "");
+  });
+  const auditTbody = document.getElementById("audit-logs-table-body");
+  if (auditTbody) {
+    auditTbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Loading data...</td></tr>';
+  }
+  const auditPage = document.getElementById("audit-page-indicator");
+  if (auditPage) auditPage.textContent = "Page 1";
+  const prevBtn = document.getElementById("audit-btn-prev");
+  if (prevBtn) prevBtn.disabled = true;
+  const nextBtn = document.getElementById("audit-btn-next");
+  if (nextBtn) nextBtn.disabled = true;
+
+  const badge = document.getElementById("current-key-tier");
+  if (badge) {
+    badge.replaceChildren();
+    badge.className = "identity-pill";
+    badge.title = "Your key's RBAC identity";
+  }
+
+  syncHeaderAndTabs(null);
+  setActiveTab("settings");
+  showLoginError("");
   document.getElementById("dashboard-container").classList.add("hidden");
   document.getElementById("login-screen").classList.remove("hidden");
 };
 document.getElementById("logout-btn")?.addEventListener("click", onLogout);
 
-const onRefresh = () => loadTab(activeTab);
+const onRefresh = () => {
+  if (!client || !me) return;
+  loadTab(activeTab);
+};
 document.getElementById("refresh-btn")?.addEventListener("click", onRefresh);
+
+function notifyGenerateAndReload(res) {
+  const count = Array.isArray(res?.files_written) ? res.files_written.length : 0;
+  const hr = res?.hook_result;
+  if (!hr) {
+    toast(`Fichiers générés (${count} fichiers)`, "info");
+    return;
+  }
+  const hookName = hr.hook_name || "hook";
+  const statusCode = hr.status_code ?? "?";
+  const is2xx = typeof hr.status_code === "number" && hr.status_code >= 200 && hr.status_code < 300;
+  const isOk = Boolean(hr.success || is2xx) && hr.success !== false && (hr.status_code === undefined || is2xx);
+  if (isOk) {
+    toast(`Généré (${count} fichiers) & appliqué via '${hookName}' (HTTP ${statusCode})`, "success");
+  } else {
+    toast(`Généré (${count} fichiers) mais erreur hook '${hookName}' (HTTP ${statusCode})`, "error");
+  }
+}
 
 document.getElementById("header-generate-apply-btn")?.addEventListener("click", async () => {
   try {
     const res = await client.post("/api/firewall/generate-and-reload");
-    if (res.hook?.status === "SUCCESS") {
-      toast("Fichiers générés & pare-feu rechargé avec succès", "success");
-    } else {
-      toast("Fichiers générés (" + (res.hook?.status || "DONE") + ")", "info");
-    }
+    notifyGenerateAndReload(res);
     if (activeTab === "deploy") await renderDeployTab();
   } catch (err) {
     toast("Erreur Generate & Apply: " + err.message, "error");
@@ -348,91 +663,60 @@ document.getElementById("header-generate-apply-btn")?.addEventListener("click", 
 });
 
 // Key Modal & Secret Reveal Event Listeners
-document.getElementById("kf-cancel")?.addEventListener("click", () => {
-  document.getElementById("create-key-modal")?.classList.add("hidden");
-});
-document.getElementById("create-key-close-x")?.addEventListener("click", () => {
-  document.getElementById("create-key-modal")?.classList.add("hidden");
-});
-document.getElementById("create-key-modal")?.addEventListener("click", (e) => {
-  if (e.target.id === "create-key-modal") {
-    document.getElementById("create-key-modal")?.classList.add("hidden");
-  }
-});
-document.getElementById("key-editor-form")?.addEventListener("submit", async (e) => {
+document.getElementById("key-editor-form")?.addEventListener("submit", (e) => {
   e.preventDefault();
   const existing = currentEditingKey;
   const isMasterTarget = Boolean(existing?.is_master);
-  try {
-    if (existing) {
-      const payload = {
-        bound_ips: document.getElementById("kf-bound-ips").value.trim(),
-      };
-      if (!isMasterTarget) {
-        payload.name = document.getElementById("kf-name").value.trim();
-        if (me.is_master) {
-          payload.can_manage_keys = document.getElementById("kf-manage-keys")?.checked || false;
-          payload.can_manage_settings = document.getElementById("kf-manage-settings")?.checked || false;
-          payload.can_manage_special_rules = document.getElementById("kf-manage-special")?.checked || false;
-          payload.can_manage_blocklists = document.getElementById("kf-manage-blocklists")?.checked || false;
-          payload.can_deploy_and_reload = document.getElementById("kf-deploy")?.checked || false;
-        }
-      }
-      await client.put(`/api/keys/${existing.id}`, payload);
-      toast("API key updated", "success");
-      document.getElementById("create-key-modal")?.classList.add("hidden");
-      await renderKeysTab();
-    } else {
-      const payload = {
-        name: document.getElementById("kf-name").value.trim(),
-        bound_ips: document.getElementById("kf-bound-ips").value.trim() || null,
-        ...(me.is_master ? {
-          can_manage_keys: document.getElementById("kf-manage-keys")?.checked || false,
-          can_manage_settings: document.getElementById("kf-manage-settings")?.checked || false,
-          can_manage_special_rules: document.getElementById("kf-manage-special")?.checked || false,
-          can_manage_blocklists: document.getElementById("kf-manage-blocklists")?.checked || false,
-          can_deploy_and_reload: document.getElementById("kf-deploy")?.checked || false,
-        } : {}),
-      };
-      const res = await client.post("/api/keys", payload);
-      document.getElementById("create-key-modal")?.classList.add("hidden");
-      await renderKeysTab();
-      showIssuedSecretBanner("API Key Created", res.raw_key || res.api_key, res.signing_secret);
-    }
-  } catch (err) {
-    toast("Save key failed: " + err.message, "error");
+  const modal = document.getElementById("create-key-modal");
+  const close = () => modal?._activeClose?.();
+  const masterScopes = me?.is_master ? {
+    can_manage_keys: document.getElementById("kf-manage-keys")?.checked || false,
+    can_manage_settings: document.getElementById("kf-manage-settings")?.checked || false,
+    can_manage_special_rules: document.getElementById("kf-manage-special")?.checked || false,
+    can_manage_blocklists: document.getElementById("kf-manage-blocklists")?.checked || false,
+    can_deploy_and_reload: document.getElementById("kf-deploy")?.checked || false,
+  } : {};
+
+  if (existing) {
+    const payload = {
+      bound_ips: getTrimmed("kf-bound-ips"),
+      ...(!isMasterTarget ? { name: getTrimmed("kf-name"), ...masterScopes } : {}),
+    };
+    submitAndRefresh({
+      action: () => client.put(`/api/keys/${existing.id}`, payload),
+      successMessage: "API key updated",
+      errorPrefix: "Save key failed: ",
+      close,
+      refresh: renderKeysTab,
+    });
+  } else {
+    const payload = {
+      name: getTrimmed("kf-name"),
+      bound_ips: getTrimmed("kf-bound-ips") || null,
+      ...masterScopes,
+    };
+    submitAndRefresh({
+      action: () => client.post("/api/keys", payload),
+      errorPrefix: "Save key failed: ",
+      close,
+      refresh: renderKeysTab,
+      onSuccess: (res) => showIssuedSecretBanner("API Key Created", res.raw_key || res.api_key, res.signing_secret),
+    });
   }
 });
 
-document.getElementById("secret-reveal-done")?.addEventListener("click", () => {
-  document.getElementById("secret-reveal-modal")?.classList.add("hidden");
-});
-document.getElementById("secret-reveal-modal")?.addEventListener("click", (e) => {
-  if (e.target.id === "secret-reveal-modal") {
-    document.getElementById("secret-reveal-modal")?.classList.add("hidden");
-  }
-});
-document.getElementById("btn-copy-secret-key")?.addEventListener("click", () => {
-  const text = document.getElementById("secret-reveal-key-val")?.textContent;
-  if (text) {
-    navigator.clipboard?.writeText(text);
-    const btn = document.getElementById("btn-copy-secret-key");
-    if (btn) {
-      btn.textContent = "Copied!";
-      setTimeout(() => (btn.textContent = "Copy"), 1500);
-    }
-  }
-});
-document.getElementById("btn-copy-secret-val")?.addEventListener("click", () => {
-  const text = document.getElementById("secret-reveal-secret-val")?.textContent;
-  if (text) {
-    navigator.clipboard?.writeText(text);
-    const btn = document.getElementById("btn-copy-secret-val");
-    if (btn) {
-      btn.textContent = "Copied!";
-      setTimeout(() => (btn.textContent = "Copy"), 1500);
-    }
-  }
+[
+  ["btn-copy-secret-key", "secret-reveal-key-val"],
+  ["btn-copy-secret-val", "secret-reveal-secret-val"],
+].forEach(([btnId, valId]) => {
+  document.getElementById(btnId)?.addEventListener("click", () => {
+    const text = document.getElementById(valId)?.textContent;
+    const btn = document.getElementById(btnId);
+    if (!text || !btn) return;
+    Promise.resolve(navigator.clipboard?.writeText(text)).catch(() => {});
+    btn.textContent = "Copied!";
+    setTimeout(() => { btn.textContent = "Copy"; }, 1500);
+  });
 });
 window.addEventListener("scroll", () => {
   document.getElementById("top-bar")?.classList.toggle("stuck", window.scrollY > 4);
@@ -444,20 +728,15 @@ window.addEventListener("scroll", () => {
 
 document.querySelectorAll(".tab-btn").forEach((btn) => {
   btn.addEventListener("click", () => {
+    if (!client || !me) return;
     const tab = btn.dataset.tab;
-    document.querySelectorAll(".tab-btn").forEach((b) => {
-      b.classList.toggle("active", b === btn);
-      b.setAttribute("aria-selected", b === btn ? "true" : "false");
-    });
-    document.querySelectorAll(".tab-panel").forEach((p) => {
-      p.classList.toggle("active", p.id === "tab-" + tab);
-    });
-    activeTab = tab;
+    setActiveTab(tab);
     loadTab(tab);
   });
 });
 
 async function loadTab(tab) {
+  if (!client || !me) return;
   try {
     if (tab === "settings") await renderSettingsTab();
     else if (tab === "docker") await renderDockerTab();
@@ -476,42 +755,148 @@ async function loadTab(tab) {
  * Tab 1: Interfaces, GeoIP, IPAutor & Zone Rules (firewall.settings)
  * ---------------------------------------------------------------------- */
 
-async function renderSettingsTab() {
-  const panel = document.getElementById("tab-settings");
-  const [settings, zoneRules, docker] = await Promise.all([
-    client.get("/api/firewall/settings"),
-    client.get("/api/firewall/zones"),
-    client.get("/api/docker/discovery"),
-  ]);
-  cachedSettings = settings;
-  cachedDockerDiscovery = docker;
+function ensureSettingsDelegation(panel) {
+  bindPanelDelegation(panel, {
+    onChange: (e) => {
+      if (e.target.id === "zone-filter-select") {
+        zoneFilterState = e.target.value;
+        renderZoneRulesTbody();
+      }
+    },
+    onInput: (e) => {
+      if (e.target.id === "zone-search-input") {
+        window._zoneSearchQuery = e.target.value;
+        renderZoneRulesTbody();
+      }
+    },
+    onSubmit: (e) => {
+      if (e.target.id !== "settings-network-form") return;
+      e.preventDefault();
+      if (!(me?.is_master || me?.can_manage_settings)) return;
+      const dhcpMap = {};
+      for (const line of linesToArray(document.getElementById("cfg-inter-dhcp").value)) {
+        dhcpMap[line] = true;
+      }
+      submitAndRefresh({
+        action: () => client.put("/api/firewall/settings", {
+          main_inter: getTrimmed("cfg-main-inter"),
+          inter_out: linesToArray(document.getElementById("cfg-inter-out").value),
+          interface_to_go_outside: linesToArray(document.getElementById("cfg-inter-outside").value),
+          intern_interface_have_access_as_local: linesToArray(document.getElementById("cfg-inter-intern-local").value),
+          interface_local: linesToArray(document.getElementById("cfg-inter-local").value),
+          interface_with_dhcp: dhcpMap,
+          interface_with_no_rules: linesToArray(document.getElementById("cfg-inter-norules").value),
+          ip_autor: linesToArray(document.getElementById("cfg-ip-autor").value),
+          ip_autor_dnat_port_tcp: linesToArray(document.getElementById("cfg-ip-autor-dnat-tcp").value),
+          ip_autor_dnat_port_udp: linesToArray(document.getElementById("cfg-ip-autor-dnat-udp").value),
+          country_open_port: getTrimmed("cfg-country-open"),
+          blocked_country: getTrimmed("cfg-blocked-country"),
+          blocked_country_2: getTrimmed("cfg-blocked-country-2"),
+        }),
+        successMessage: "Paramètres réseau sauvegardés",
+        errorPrefix: "Erreur sauvegarde: ",
+        refresh: renderSettingsTab,
+      });
+    },
+    onClick: (e) => {
+      if (!(me?.is_master || me?.can_manage_settings)) return;
+      if (e.target.closest("#btn-new-zone-rule")) {
+        showZoneRuleForm(null);
+        return;
+      }
+      const toggleBtn = e.target.closest("[data-toggle-zone]");
+      if (toggleBtn) {
+        const rule = cachedZoneRules.find((r) => r.id === toggleBtn.dataset.toggleZone);
+        if (!rule) return;
+        submitAndRefresh({
+          action: () => client.put("/api/firewall/zones/" + rule.id, {
+            zone: rule.zone,
+            rule_kind: rule.rule_kind,
+            value: rule.value,
+            enabled: !rule.enabled,
+            comment: rule.comment || null,
+            sort_order: Number.isFinite(Number(rule.sort_order)) ? Number(rule.sort_order) : 0,
+          }),
+          successMessage: rule.enabled ? "Règle désactivée" : "Règle activée",
+          errorPrefix: "Erreur bascule: ",
+          refresh: refreshZoneRules,
+        });
+        return;
+      }
+      const editBtn = e.target.closest("[data-edit-zone]");
+      if (editBtn) {
+        const rule = cachedZoneRules.find((r) => r.id === editBtn.dataset.editZone);
+        if (rule) showZoneRuleForm(rule);
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-zone]");
+      if (delBtn && confirm("Supprimer cette règle de zone ?")) {
+        submitAndRefresh({
+          action: () => client.del("/api/firewall/zones/" + delBtn.dataset.deleteZone),
+          successMessage: "Règle supprimée",
+          errorPrefix: "Erreur suppression: ",
+          refresh: refreshZoneRules,
+        });
+      }
+    },
+  });
+}
 
-  const canEdit = me.is_master || me.can_manage_settings;
-  const dhcpLines = Object.entries(settings.interface_with_dhcp || {})
-    .filter(([, enabled]) => enabled)
-    .map(([iface]) => iface)
-    .join("\n");
+function renderZoneRulesTbody() {
+  const canEdit = me?.is_master || me?.can_manage_settings;
+  const allOpt = document.querySelector('#zone-filter-select option[value=""]');
+  if (allOpt) allOpt.textContent = `Toutes les zones (${cachedZoneRules.length})`;
 
-  const filteredZones = zoneRules.filter((r) => {
+  const q = (window._zoneSearchQuery || "").toLowerCase();
+  const filteredZones = cachedZoneRules.filter((r) => {
     if (zoneFilterState && r.zone !== zoneFilterState) return false;
-    if (window._zoneSearchQuery) {
-      const q = window._zoneSearchQuery.toLowerCase();
+    if (q) {
       const hay = `${r.zone} ${r.rule_kind} ${r.value} ${r.container_name || ""} ${r.comment || ""}`.toLowerCase();
       if (!hay.includes(q)) return false;
     }
     return true;
   });
 
-  const containerOptions = (docker.containers || [])
-    .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)} (${escapeHtml(c.state)})</option>`)
-    .join("");
-  const networkOptions = (docker.networks || [])
-    .map((n) => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)}</option>`)
-    .join("");
+  const tbody = document.getElementById("zone-rules-tbody");
+  if (tbody) {
+    tbody.innerHTML = filteredZones.length
+      ? filteredZones.map((r) => renderZoneRuleRow(r, canEdit)).join("")
+      : `<tr><td colspan="8" class="empty-state">Aucune règle pour ce filtre.</td></tr>`;
+  }
+}
 
-  panel.innerHTML = `
-    <datalist id="dl-containers">${containerOptions}</datalist>
-    <datalist id="dl-networks">${networkOptions}</datalist>
+async function refreshZoneRules() {
+  cachedZoneRules = await client.get("/api/firewall/zones");
+  renderZoneRulesTbody();
+}
+
+async function renderSettingsTab() {
+  const panel = document.getElementById("tab-settings");
+  if (!panel) return;
+  if (!canAccessTab(me, "settings")) {
+    panel.innerHTML = '<section class="card"><p class="empty-state">Aucune permission de gestion réseau/pare-feu accordée à cette clé API (<code>can_manage_settings</code> requise).</p></section>';
+    delete panel.dataset.permKey;
+    return;
+  }
+  ensureSettingsDelegation(panel);
+  const [settings, zoneRules, docker] = await Promise.all([
+    client.get("/api/firewall/settings"),
+    client.get("/api/firewall/zones"),
+    client.get("/api/docker/discovery"),
+  ]);
+  cachedSettings = settings;
+  cachedZoneRules = zoneRules;
+  cachedDockerDiscovery = docker;
+
+  const canEdit = Boolean(me?.is_master || me?.can_manage_settings);
+  const dhcpLines = Object.entries(settings.interface_with_dhcp || {})
+    .filter(([, enabled]) => enabled)
+    .map(([iface]) => iface)
+    .join("\n");
+
+  const rebuilt = ensurePanelShell(panel, String(canEdit), () => `
+    <datalist id="dl-containers"></datalist>
+    <datalist id="dl-networks"></datalist>
 
     <section class="card">
       <form id="settings-network-form">
@@ -525,76 +910,76 @@ async function renderSettingsTab() {
         <div class="grid-3">
           <div class="form-group">
             <label for="cfg-main-inter">Interface Principale Externe (<code>mainInter</code>)</label>
-            <input type="text" id="cfg-main-inter" class="input-field font-mono" value="${escapeHtml(settings.main_inter)}" required>
+            <input type="text" id="cfg-main-inter" class="input-field font-mono" required>
           </div>
           <div class="form-group">
             <label for="cfg-country-open">Pays Autorisés Zone Open (<code>countryOpenPort</code>, ex: <code>FR,CH</code>)</label>
-            <input type="text" id="cfg-country-open" class="input-field font-mono" value="${escapeHtml(settings.country_open_port)}">
+            <input type="text" id="cfg-country-open" class="input-field font-mono">
           </div>
           <div class="form-group">
             <label for="cfg-blocked-country">Pays Bloqués 1 &amp; 2 (<code>blockedCountry</code> / <code>blockedCountry2</code>)</label>
-            <div style="display:flex;gap:0.5rem;">
-              <input type="text" id="cfg-blocked-country" class="input-field font-mono" placeholder="blockedCountry" value="${escapeHtml(settings.blocked_country)}">
-              <input type="text" id="cfg-blocked-country-2" class="input-field font-mono" placeholder="blockedCountry2" value="${escapeHtml(settings.blocked_country_2)}">
+            <div class="inline-pair">
+              <input type="text" id="cfg-blocked-country" class="input-field font-mono" placeholder="blockedCountry">
+              <input type="text" id="cfg-blocked-country-2" class="input-field font-mono" placeholder="blockedCountry2" aria-label="Pays bloqué 2 (blockedCountry2)">
             </div>
           </div>
           <div class="form-group">
             <label for="cfg-inter-out">Interfaces Sortantes (<code>INTEROut</code>: <code>iface;ipv4;ipv6</code>)</label>
-            <textarea id="cfg-inter-out" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.inter_out))}</textarea>
+            <textarea id="cfg-inter-out" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-inter-outside">Interfaces Accès Sortant NAT (<code>interfaceToGoOutSide</code>)</label>
-            <textarea id="cfg-inter-outside" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.interface_to_go_outside))}</textarea>
+            <textarea id="cfg-inter-outside" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-inter-intern-local">Interfaces Internes accès Local (<code>internInterfaceHaveAccessAsLocal</code>)</label>
-            <textarea id="cfg-inter-intern-local" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.intern_interface_have_access_as_local))}</textarea>
+            <textarea id="cfg-inter-intern-local" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-inter-local">Interfaces Locales (<code>interfaceLocal</code>)</label>
-            <textarea id="cfg-inter-local" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.interface_local))}</textarea>
+            <textarea id="cfg-inter-local" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-inter-dhcp">Interfaces avec DHCP actif (<code>interfaceWithDHCP</code>: <code>iface;v4;v6</code>)</label>
-            <textarea id="cfg-inter-dhcp" class="input-field font-mono" rows="2">${escapeHtml(dhcpLines)}</textarea>
+            <textarea id="cfg-inter-dhcp" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-inter-norules">Interfaces sans règles auto (<code>interfaceWithNoRules</code>)</label>
-            <textarea id="cfg-inter-norules" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.interface_with_no_rules))}</textarea>
+            <textarea id="cfg-inter-norules" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-ip-autor">IPs de Confiance (<code>IPAutor</code> — IPv4 / IPv6 / CIDR)</label>
-            <textarea id="cfg-ip-autor" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.ip_autor))}</textarea>
+            <textarea id="cfg-ip-autor" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-ip-autor-dnat-tcp">DNAT TCP IPs de Confiance (<code>IPAutorDnatPortTCP</code>)</label>
-            <textarea id="cfg-ip-autor-dnat-tcp" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.ip_autor_dnat_port_tcp))}</textarea>
+            <textarea id="cfg-ip-autor-dnat-tcp" class="input-field font-mono" rows="2"></textarea>
           </div>
           <div class="form-group">
             <label for="cfg-ip-autor-dnat-udp">DNAT UDP IPs de Confiance (<code>IPAutorDnatPortUDP</code>)</label>
-            <textarea id="cfg-ip-autor-dnat-udp" class="input-field font-mono" rows="2">${escapeHtml(arrayToLines(settings.ip_autor_dnat_port_udp))}</textarea>
+            <textarea id="cfg-ip-autor-dnat-udp" class="input-field font-mono" rows="2"></textarea>
           </div>
         </div>
       </form>
     </section>
 
-    <section class="card" style="margin-top:1.25rem;">
+    <section class="card mt-5">
       <div class="list-header">
         <h2>Règles d'Ouverture par Zone (<code>ip_autor</code>, <code>internal</code>, <code>local</code>, <code>open</code>, <code>ww</code>)</h2>
-        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
-          <input type="text" id="zone-search-input" class="input-field" style="width:270px;" placeholder="Filtrer port, conteneur, note..." value="${escapeHtml(window._zoneSearchQuery || "")}">
-          <select id="zone-filter-select" class="input-field" style="width:auto;">
-            <option value="">Toutes les zones (${zoneRules.length})</option>
-            <option value="ip_autor" ${zoneFilterState === "ip_autor" ? "selected" : ""}>ip_autor (Trusted IPs)</option>
-            <option value="internal" ${zoneFilterState === "internal" ? "selected" : ""}>internal</option>
-            <option value="local" ${zoneFilterState === "local" ? "selected" : ""}>local</option>
-            <option value="open" ${zoneFilterState === "open" ? "selected" : ""}>open (GeoIP)</option>
-            <option value="ww" ${zoneFilterState === "ww" ? "selected" : ""}>ww (WorldWide)</option>
+        <div class="toolbar-group">
+          <input type="text" id="zone-search-input" class="input-field search-input" placeholder="Filtrer port, conteneur, note..." aria-label="Filtrer les règles de zone">
+          <select id="zone-filter-select" class="input-field select-compact" aria-label="Filtrer par zone">
+            <option value="">Toutes les zones (0)</option>
+            <option value="ip_autor">ip_autor (Trusted IPs)</option>
+            <option value="internal">internal</option>
+            <option value="local">local</option>
+            <option value="open">open (GeoIP)</option>
+            <option value="ww">ww (WorldWide)</option>
           </select>
           ${canEdit ? `<button type="button" id="btn-new-zone-rule" class="btn btn-primary">+ Nouvelle Règle de Zone</button>` : ""}
         </div>
       </div>
-      <p class="text-muted text-sm" style="margin-bottom:1rem;">
+      <p class="text-muted text-sm mb-4">
         Vous pouvez enregistrer des règles pour n'importe quel conteneur Docker, même arrêté. Lors de la génération de <code>firewall.settings</code>, seules les règles dont le conteneur cible est <strong>RUNNING</strong> seront écrites dans le fichier généré.
       </p>
       <div class="table-container">
@@ -611,116 +996,41 @@ async function renderSettingsTab() {
               <th>Actions</th>
             </tr>
           </thead>
-          <tbody>
-            ${filteredZones.length ? filteredZones.map((r) => renderZoneRuleRow(r, canEdit)).join("") : `<tr><td colspan="8" class="empty-state">Aucune règle pour ce filtre.</td></tr>`}
-          </tbody>
+          <tbody id="zone-rules-tbody"></tbody>
         </table>
       </div>
     </section>
-  `;
+  `);
 
-  document.getElementById("zone-filter-select").addEventListener("change", (e) => {
-    zoneFilterState = e.target.value;
-    renderSettingsTab();
-  });
-  document.getElementById("zone-search-input")?.addEventListener("input", (e) => {
-    window._zoneSearchQuery = e.target.value;
-    const pos = e.target.selectionStart;
-    renderSettingsTab().then(() => {
-      const el = document.getElementById("zone-search-input");
-      if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-    });
-  });
-
-  if (canEdit) {
-    document.getElementById("settings-network-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const dhcpMap = {};
-      for (const line of linesToArray(document.getElementById("cfg-inter-dhcp").value)) {
-        dhcpMap[line] = true;
-      }
-      try {
-        await client.put("/api/firewall/settings", {
-          main_inter: document.getElementById("cfg-main-inter").value.trim(),
-          inter_out: linesToArray(document.getElementById("cfg-inter-out").value),
-          interface_to_go_outside: linesToArray(document.getElementById("cfg-inter-outside").value),
-          intern_interface_have_access_as_local: linesToArray(document.getElementById("cfg-inter-intern-local").value),
-          interface_local: linesToArray(document.getElementById("cfg-inter-local").value),
-          interface_with_dhcp: dhcpMap,
-          interface_with_no_rules: linesToArray(document.getElementById("cfg-inter-norules").value),
-          ip_autor: linesToArray(document.getElementById("cfg-ip-autor").value),
-          ip_autor_dnat_port_tcp: linesToArray(document.getElementById("cfg-ip-autor-dnat-tcp").value),
-          ip_autor_dnat_port_udp: linesToArray(document.getElementById("cfg-ip-autor-dnat-udp").value),
-          country_open_port: document.getElementById("cfg-country-open").value.trim(),
-          blocked_country: document.getElementById("cfg-blocked-country").value.trim(),
-          blocked_country_2: document.getElementById("cfg-blocked-country-2").value.trim(),
-        });
-        toast("Paramètres réseau sauvegardés", "success");
-        await renderSettingsTab();
-      } catch (err) {
-        toast("Erreur sauvegarde: " + err.message, "error");
-      }
-    });
-
-    const newBtn = document.getElementById("btn-new-zone-rule");
-    if (newBtn) {
-      newBtn.addEventListener("click", () => showZoneRuleForm(null));
-    }
-
-    panel.querySelectorAll("[data-toggle-zone]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const rule = zoneRules.find((r) => r.id === btn.dataset.toggleZone);
-        if (!rule) return;
-        try {
-          await client.put("/api/firewall/zones/" + rule.id, {
-            zone: rule.zone,
-            rule_kind: rule.rule_kind,
-            value: rule.value,
-            container_name: rule.container_name || null,
-            enabled: !rule.enabled,
-            comment: rule.comment || "",
-          });
-          toast(rule.enabled ? "Règle désactivée" : "Règle activée", "success");
-          await renderSettingsTab();
-        } catch (err) {
-          toast("Erreur bascule: " + err.message, "error");
-        }
-      });
-    });
-
-    panel.querySelectorAll("[data-edit-zone]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const rule = zoneRules.find((r) => r.id === btn.dataset.editZone);
-        if (rule) showZoneRuleForm(rule);
-      });
-    });
-
-    panel.querySelectorAll("[data-delete-zone]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!confirm("Supprimer cette règle de zone ?")) return;
-        try {
-          await client.del("/api/firewall/zones/" + btn.dataset.deleteZone);
-          toast("Règle supprimée", "success");
-          await renderSettingsTab();
-        } catch (err) {
-          toast("Erreur suppression: " + err.message, "error");
-        }
-      });
-    });
+  if (rebuilt) {
+    setVal("zone-search-input", window._zoneSearchQuery || "");
+    setVal("zone-filter-select", zoneFilterState);
   }
+  updateDockerDatalists("dl-containers", "dl-networks", docker);
+  setVal("cfg-main-inter", settings.main_inter);
+  setVal("cfg-country-open", settings.country_open_port);
+  setVal("cfg-blocked-country", settings.blocked_country);
+  setVal("cfg-blocked-country-2", settings.blocked_country_2);
+  setVal("cfg-inter-out", arrayToLines(settings.inter_out));
+  setVal("cfg-inter-outside", arrayToLines(settings.interface_to_go_outside));
+  setVal("cfg-inter-intern-local", arrayToLines(settings.intern_interface_have_access_as_local));
+  setVal("cfg-inter-local", arrayToLines(settings.interface_local));
+  setVal("cfg-inter-dhcp", dhcpLines);
+  setVal("cfg-inter-norules", arrayToLines(settings.interface_with_no_rules));
+  setVal("cfg-ip-autor", arrayToLines(settings.ip_autor));
+  setVal("cfg-ip-autor-dnat-tcp", arrayToLines(settings.ip_autor_dnat_port_tcp));
+  setVal("cfg-ip-autor-dnat-udp", arrayToLines(settings.ip_autor_dnat_port_udp));
+  renderZoneRulesTbody();
 }
 
 function renderZoneRuleRow(r, canEdit) {
-  const toggleBadge = canEdit
-    ? `<button type="button" class="badge badge-toggle ${r.enabled ? "badge-running" : "badge-stopped"}" data-toggle-zone="${escapeHtml(r.id)}" title="Cliquer pour activer/désactiver en 1 clic">${r.enabled ? "OUI" : "NON"}</button>`
-    : (r.enabled ? `<span class="badge badge-running">OUI</span>` : `<span class="badge badge-stopped">NON</span>`);
   return `<tr>
     <td class="font-mono"><span class="badge">${escapeHtml(r.zone)}</span></td>
     <td class="font-mono">${escapeHtml(r.rule_kind)}</td>
     <td class="font-mono">${escapeHtml(r.value)}</td>
     <td class="font-mono">${escapeHtml(r.container_name || "—")}</td>
     <td>${r.container_name ? statusBadge(r.container_status) : `<span class="text-muted text-sm">Hôte</span>`}</td>
-    <td>${toggleBadge}</td>
+    <td>${renderToggleBadge(r.enabled, canEdit, "data-toggle-zone", r.id)}</td>
     <td class="text-muted text-sm">${escapeHtml(r.comment || "—")}</td>
     <td class="row-actions">
       ${canEdit ? `<div class="row-actions-group">
@@ -735,20 +1045,29 @@ function openEditorModal(modal, title, content, cancelId) {
   const previousFocus = document.activeElement;
   const slot = modal.querySelector(".modal-editor");
   const closeButton = modal.querySelector(".btn-modal-close");
-  modal.querySelector("h3").textContent = title;
-  slot.innerHTML = content;
+  if (title !== null && title !== undefined) {
+    const heading = modal.querySelector("h3");
+    if (heading) heading.textContent = title;
+  }
+  if (slot && content !== null && content !== undefined) {
+    slot.innerHTML = content;
+  }
+  const cancelButton = cancelId ? document.getElementById(cancelId) : null;
 
   const close = () => {
-    if (closeButton.onclick !== close) return;
+    if (modal._activeClose !== close) return;
+    modal._activeClose = null;
     modal.classList.add("hidden");
     modal.onclick = null;
     modal.onkeydown = null;
-    closeButton.onclick = null;
-    slot.replaceChildren();
+    if (closeButton) closeButton.onclick = null;
+    if (cancelButton) cancelButton.onclick = null;
+    if (slot) slot.replaceChildren();
     if (previousFocus?.isConnected) previousFocus.focus();
   };
-  closeButton.onclick = close;
-  document.getElementById(cancelId).onclick = close;
+  modal._activeClose = close;
+  if (closeButton) closeButton.onclick = close;
+  if (cancelButton) cancelButton.onclick = close;
   modal.onclick = (event) => {
     if (event.target === modal) close();
   };
@@ -756,7 +1075,7 @@ function openEditorModal(modal, title, content, cancelId) {
     if (event.key === "Escape") close();
   };
   modal.classList.remove("hidden");
-  closeButton.focus();
+  (closeButton || cancelButton)?.focus();
   return close;
 }
 
@@ -764,7 +1083,7 @@ function showZoneRuleForm(existing) {
   const modal = document.getElementById("zone-rule-modal");
   const close = openEditorModal(modal, existing ? "Modifier la Règle de Zone" : "Nouvelle Règle de Zone", `
     <form id="zone-rule-editor-form">
-      <div class="grid-2" style="margin-top:0.75rem;">
+      <div class="grid-2 mt-3">
         <div class="form-group">
           <label for="zr-zone">Zone</label>
           <select id="zr-zone" class="input-field" required>
@@ -799,22 +1118,22 @@ function showZoneRuleForm(existing) {
           <label for="zr-comment">Commentaire (optionnel)</label>
           <input type="text" id="zr-comment" class="input-field" value="${escapeHtml(existing?.comment || "")}">
         </div>
-        <div class="form-group" style="grid-column: 1 / -1;">
+        <div class="form-group form-group-grow">
           <label>Assistant rapide règle Docker (remplit automatiquement la valeur)</label>
-          <div style="display:grid;grid-template-columns:repeat(auto-fit,minmax(140px,1fr));gap:0.6rem;">
-            <input type="text" id="zr-helper-extport" class="input-field font-mono" placeholder="Port ext (443)">
-            <input type="text" id="zr-helper-net" list="dl-networks" class="input-field font-mono" placeholder="Réseau (ext)">
-            <input type="text" id="zr-helper-container" list="dl-containers" class="input-field font-mono" placeholder="Conteneur">
-            <input type="text" id="zr-helper-cport" class="input-field font-mono" placeholder="Port cible">
+          <div class="helper-grid">
+            <input type="text" id="zr-helper-extport" class="input-field font-mono" placeholder="Port ext (443)" aria-label="Port externe">
+            <input type="text" id="zr-helper-net" list="dl-networks" class="input-field font-mono" placeholder="Réseau (ext)" aria-label="Réseau Docker">
+            <input type="text" id="zr-helper-container" list="dl-containers" class="input-field font-mono" placeholder="Conteneur" aria-label="Nom du conteneur">
+            <input type="text" id="zr-helper-cport" class="input-field font-mono" placeholder="Port cible" aria-label="Port cible">
           </div>
         </div>
-        <div class="form-group" style="grid-column: 1 / -1;display:flex;align-items:center;gap:1rem;">
+        <div class="form-group form-group-grow form-inline-row">
           <label class="checkbox-container"><input type="checkbox" id="zr-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Règle activée</span></label>
           <label for="zr-order">Ordre:</label>
-          <input type="number" id="zr-order" class="input-field font-mono" style="width:90px;" value="${existing ? existing.sort_order : 100}">
+          <input type="number" id="zr-order" class="input-field font-mono input-order" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
-      <div class="form-actions" style="margin-top:0.75rem;">
+      <div class="form-actions mt-3">
         <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
         <button type="button" id="zr-cancel" class="btn btn-cancel">Annuler</button>
       </div>
@@ -834,25 +1153,22 @@ function showZoneRuleForm(existing) {
     document.getElementById(id).addEventListener("input", updateFromHelper);
   });
 
-  document.getElementById("zone-rule-editor-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const payload = {
+  bindEntityModalForm("zone-rule-editor-form", {
+    endpoint: "/api/firewall/zones",
+    existing,
+    buildPayload: () => ({
       zone: document.getElementById("zr-zone").value,
       rule_kind: document.getElementById("zr-kind").value,
-      value: document.getElementById("zr-value").value.trim(),
+      value: getTrimmed("zr-value"),
       enabled: document.getElementById("zr-enabled").checked,
-      comment: document.getElementById("zr-comment").value.trim() || null,
-      sort_order: Number(document.getElementById("zr-order").value) || 0,
-    };
-    try {
-      if (existing) await client.put("/api/firewall/zones/" + existing.id, payload);
-      else await client.post("/api/firewall/zones", payload);
-      toast("Règle de zone enregistrée", "success");
-      close();
-      await renderSettingsTab();
-    } catch (err) {
-      toast("Erreur: " + err.message, "error");
-    }
+      comment: getTrimmed("zr-comment") || null,
+      sort_order: Number.isFinite(Number(document.getElementById("zr-order").value))
+        ? Number(document.getElementById("zr-order").value)
+        : 0,
+    }),
+    successMessage: "Règle de zone enregistrée",
+    close,
+    refresh: refreshZoneRules,
   });
 }
 
@@ -860,8 +1176,115 @@ function showZoneRuleForm(existing) {
  * Tab 2: Docker Discovery & Inter-Container Rules (dockerAccessBetweenThem)
  * ---------------------------------------------------------------------- */
 
+function ensureDockerDelegation(panel) {
+  bindPanelDelegation(panel, {
+    onInput: (e) => {
+      if (e.target.id === "docker-rule-search") {
+        window._dockerSearchQuery = e.target.value;
+        renderDockerRulesTbody();
+      }
+    },
+    onSubmit: (e) => {
+      if (e.target.id !== "docker-networks-settings-form") return;
+      e.preventDefault();
+      if (!(me?.is_master || me?.can_manage_settings)) return;
+      submitAndRefresh({
+        action: () => client.put("/api/firewall/settings", {
+          docker_network_with_internet_access: linesToArray(document.getElementById("dk-net-internet").value),
+          docker_network_with_access: linesToArray(document.getElementById("dk-net-access").value),
+        }),
+        successMessage: "Réseaux Docker sauvegardés",
+        errorPrefix: "Erreur sauvegarde: ",
+        refresh: renderDockerTab,
+      });
+    },
+    onClick: (e) => {
+      if (!(me?.is_master || me?.can_manage_settings)) return;
+      if (e.target.closest("#btn-new-docker-rule")) {
+        showDockerRuleForm(null);
+        return;
+      }
+      const toggleBtn = e.target.closest("[data-toggle-dkrule]");
+      if (toggleBtn) {
+        const rule = cachedDockerRules.find((r) => r.id === toggleBtn.dataset.toggleDkrule);
+        if (!rule) return;
+        submitAndRefresh({
+          action: () => client.put("/api/firewall/docker-rules/" + rule.id, {
+            source_container: rule.source_container,
+            destination_container: rule.destination_container,
+            network_name: rule.network_name,
+            proto: rule.proto,
+            ports: rule.ports,
+            enabled: !rule.enabled,
+            comment: rule.comment || null,
+            sort_order: rule.sort_order ?? 0,
+          }),
+          successMessage: rule.enabled ? "Flux désactivé" : "Flux activé",
+          errorPrefix: "Erreur bascule: ",
+          refresh: refreshDockerRules,
+        });
+        return;
+      }
+      const editBtn = e.target.closest("[data-edit-dkrule]");
+      if (editBtn) {
+        const rule = cachedDockerRules.find((r) => r.id === editBtn.dataset.editDkrule);
+        if (rule) showDockerRuleForm(rule);
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-dkrule]");
+      if (delBtn && confirm("Supprimer ce flux inter-conteneurs ?")) {
+        submitAndRefresh({
+          action: () => client.del("/api/firewall/docker-rules/" + delBtn.dataset.deleteDkrule),
+          successMessage: "Flux supprimé",
+          errorPrefix: "Erreur suppression: ",
+          refresh: refreshDockerRules,
+        });
+      }
+    },
+  });
+}
+
+function renderDockerRulesTbody() {
+  const canEdit = me?.is_master || me?.can_manage_settings;
+  const q = (window._dockerSearchQuery || "").toLowerCase();
+  const visibleRules = q
+    ? cachedDockerRules.filter((r) => `${r.source_container} ${r.destination_container} ${r.network_name} ${r.proto} ${r.ports} ${r.comment || ""}`.toLowerCase().includes(q))
+    : cachedDockerRules;
+  const tbody = document.getElementById("docker-rules-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = visibleRules.length ? visibleRules.map((r) => `
+    <tr>
+      <td class="font-mono">${escapeHtml(r.source_container)}</td>
+      <td>${statusBadge(r.source_status)}</td>
+      <td class="font-mono">${escapeHtml(r.destination_container)}</td>
+      <td>${statusBadge(r.destination_status)}</td>
+      <td class="font-mono">${escapeHtml(r.network_name)}</td>
+      <td class="font-mono">${escapeHtml(r.proto.toUpperCase())}</td>
+      <td class="font-mono">${escapeHtml(r.ports)}</td>
+      <td>${renderToggleBadge(r.enabled, canEdit, "data-toggle-dkrule", r.id)}</td>
+      <td class="row-actions">
+        ${canEdit ? `<div class="row-actions-group">
+          <button type="button" class="btn btn-secondary btn-sm" data-edit-dkrule="${escapeHtml(r.id)}">Éditer</button>
+          <button type="button" class="btn btn-danger btn-sm" data-delete-dkrule="${escapeHtml(r.id)}">Suppr.</button>
+        </div>` : "—"}
+      </td>
+    </tr>`).join("") : `<tr><td colspan="9" class="empty-state">Aucun flux inter-conteneurs pour ce filtre.</td></tr>`;
+}
+
+async function refreshDockerRules() {
+  cachedDockerRules = await client.get("/api/firewall/docker-rules");
+  renderDockerRulesTbody();
+}
+
 async function renderDockerTab() {
   const panel = document.getElementById("tab-docker");
+  if (!panel) return;
+  if (!canAccessTab(me, "docker")) {
+    panel.innerHTML = '<section class="card"><p class="empty-state">Missing <code>can_manage_settings</code> permission.</p></section>';
+    delete panel.dataset.permKey;
+    return;
+  }
+  ensureDockerDelegation(panel);
   const [settings, docker, interRules] = await Promise.all([
     client.get("/api/firewall/settings"),
     client.get("/api/docker/discovery"),
@@ -869,18 +1292,12 @@ async function renderDockerTab() {
   ]);
   cachedSettings = settings;
   cachedDockerDiscovery = docker;
+  cachedDockerRules = interRules;
 
-  const canEdit = me.is_master || me.can_manage_settings;
-  const containerOptions = (docker.containers || [])
-    .map((c) => `<option value="${escapeHtml(c.name)}">${escapeHtml(c.name)} (${escapeHtml(c.state)})</option>`)
-    .join("");
-  const networkOptions = (docker.networks || [])
-    .map((n) => `<option value="${escapeHtml(n.name)}">${escapeHtml(n.name)}</option>`)
-    .join("");
-
-  panel.innerHTML = `
-    <datalist id="dl-docker-containers">${containerOptions}</datalist>
-    <datalist id="dl-docker-networks">${networkOptions}</datalist>
+  const canEdit = Boolean(me?.is_master || me?.can_manage_settings);
+  const rebuilt = ensurePanelShell(panel, String(canEdit), () => `
+    <datalist id="dl-docker-containers"></datalist>
+    <datalist id="dl-docker-networks"></datalist>
 
     <section class="card">
       <form id="docker-networks-settings-form">
@@ -894,25 +1311,25 @@ async function renderDockerTab() {
         <div class="grid-2">
           <div class="form-group">
             <label for="dk-net-internet">Réseaux Docker avec accès Internet sortant (<code>dockerNetworkWithInternetAccess</code> — 1 par ligne)</label>
-            <textarea id="dk-net-internet" class="input-field font-mono" rows="3">${escapeHtml(arrayToLines(settings.docker_network_with_internet_access))}</textarea>
+            <textarea id="dk-net-internet" class="input-field font-mono" rows="3"></textarea>
           </div>
           <div class="form-group">
             <label for="dk-net-access">Réseaux Docker gérés par le pare-feu (<code>dockerNetworkWithAccess</code> — 1 par ligne)</label>
-            <textarea id="dk-net-access" class="input-field font-mono" rows="3">${escapeHtml(arrayToLines(settings.docker_network_with_access))}</textarea>
+            <textarea id="dk-net-access" class="input-field font-mono" rows="3"></textarea>
           </div>
         </div>
       </form>
     </section>
 
-    <section class="card" style="margin-top:1.25rem;">
+    <section class="card mt-5">
       <div class="list-header">
         <h2>Flux Inter-Conteneurs (<code>dockerAccessBetweenThem</code>)</h2>
-        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
-          <input type="text" id="docker-rule-search" class="input-field" style="width:270px;" placeholder="Filtrer conteneur, port, réseau..." value="${escapeHtml(window._dockerSearchQuery || "")}">
+        <div class="toolbar-group">
+          <input type="text" id="docker-rule-search" class="input-field search-input" placeholder="Filtrer conteneur, port, réseau..." aria-label="Filtrer les flux inter-conteneurs">
           ${canEdit ? `<button type="button" id="btn-new-docker-rule" class="btn btn-primary">+ Nouveau Flux Inter-Conteneurs</button>` : ""}
         </div>
       </div>
-      <p class="text-muted text-sm" style="margin-bottom:1rem;">
+      <p class="text-muted text-sm mb-4">
         Format généré: <code>source;destination;network;proto;ports</code>. Lors du clic sur <strong>Générer</strong>, seules les règles dont les <strong>deux conteneurs (source ET destination) sont RUNNING</strong> sont écrites dans <code>firewall.settings</code>.
       </p>
       <div class="table-container">
@@ -930,151 +1347,70 @@ async function renderDockerTab() {
               <th>Actions</th>
             </tr>
           </thead>
-          <tbody>
-            ${(() => {
-              const q = (window._dockerSearchQuery || "").toLowerCase();
-              const visibleRules = q
-                ? interRules.filter((r) => `${r.source_container} ${r.destination_container} ${r.network_name} ${r.proto} ${r.ports} ${r.comment || ""}`.toLowerCase().includes(q))
-                : interRules;
-              return visibleRules.length ? visibleRules.map((r) => {
-                const toggleBadge = canEdit
-                  ? `<button type="button" class="badge badge-toggle ${r.enabled ? "badge-running" : "badge-stopped"}" data-toggle-dkrule="${escapeHtml(r.id)}" title="Cliquer pour activer/désactiver en 1 clic">${r.enabled ? "OUI" : "NON"}</button>`
-                  : (r.enabled ? `<span class="badge badge-running">OUI</span>` : `<span class="badge badge-stopped">NON</span>`);
-                return `
-                  <tr>
-                    <td class="font-mono">${escapeHtml(r.source_container)}</td>
-                    <td>${statusBadge(r.source_status)}</td>
-                    <td class="font-mono">${escapeHtml(r.destination_container)}</td>
-                    <td>${statusBadge(r.destination_status)}</td>
-                    <td class="font-mono">${escapeHtml(r.network_name)}</td>
-                    <td class="font-mono">${escapeHtml(r.proto.toUpperCase())}</td>
-                    <td class="font-mono">${escapeHtml(r.ports)}</td>
-                    <td>${toggleBadge}</td>
-                    <td class="row-actions">
-                      ${canEdit ? `<div class="row-actions-group">
-                        <button type="button" class="btn btn-secondary btn-sm" data-edit-dkrule="${escapeHtml(r.id)}">Éditer</button>
-                        <button type="button" class="btn btn-danger btn-sm" data-delete-dkrule="${escapeHtml(r.id)}">Suppr.</button>
-                      </div>` : "—"}
-                    </td>
-                  </tr>`;
-              }).join("") : `<tr><td colspan="9" class="empty-state">Aucun flux inter-conteneurs pour ce filtre.</td></tr>`;
-            })()}
-          </tbody>
+          <tbody id="docker-rules-tbody"></tbody>
         </table>
       </div>
     </section>
 
-    <section class="card" style="margin-top:1.5rem;">
+    <section class="card mt-6">
       <div class="list-header">
-        <h2>Inventaire du Démon Docker (<code>${escapeHtml(docker.endpoint)}</code>)</h2>
-        <span>${docker.reachable ? `<span class="badge badge-running">CONNECTÉ (${docker.containers.length} conteneurs, ${docker.networks.length} réseaux)</span>` : `<span class="badge badge-missing">INJOIGNABLE: ${escapeHtml(docker.error || "")}</span>`}</span>
+        <h2>Inventaire du Démon Docker (<code id="docker-daemon-endpoint"></code>)</h2>
+        <span id="docker-daemon-status"></span>
       </div>
       <div class="grid-2">
         <div class="table-container">
           <h3>Conteneurs Découverts</h3>
           <table class="data-table">
             <thead><tr><th>Nom</th><th>État</th><th>Image</th><th>Réseaux &amp; IPs</th></tr></thead>
-            <tbody>
-              ${docker.containers.length ? docker.containers.map((c) => {
-                const nets = Object.entries(c.networks || {})
-                  .map(([n, ip]) => `${n}: ${ip.ipv4 || "—"} ${ip.ipv6 ? "/ " + ip.ipv6 : ""}`)
-                  .join(" | ");
-                return `<tr>
-                  <td class="font-mono">${escapeHtml(c.name)}</td>
-                  <td>${statusBadge(c.state)}</td>
-                  <td class="font-mono text-sm">${escapeHtml(c.image)}</td>
-                  <td class="font-mono text-sm">${escapeHtml(nets || "—")}</td>
-                </tr>`;
-              }).join("") : `<tr><td colspan="4" class="empty-state">Aucun conteneur retourné par le démon Docker.</td></tr>`}
-            </tbody>
+            <tbody id="docker-containers-tbody"></tbody>
           </table>
         </div>
         <div class="table-container">
           <h3>Réseaux Docker Découverts</h3>
           <table class="data-table">
             <thead><tr><th>Nom</th><th>Driver</th><th>Subnets</th></tr></thead>
-            <tbody>
-              ${docker.networks.length ? docker.networks.map((n) => `<tr>
-                <td class="font-mono">${escapeHtml(n.name)}</td>
-                <td class="font-mono">${escapeHtml(n.driver)}</td>
-                <td class="font-mono text-sm">${escapeHtml((n.subnets || []).join(", ") || "—")}</td>
-              </tr>`).join("") : `<tr><td colspan="3" class="empty-state">Aucun réseau retourné par le démon Docker.</td></tr>`}
-            </tbody>
+            <tbody id="docker-networks-tbody"></tbody>
           </table>
         </div>
       </div>
     </section>
-  `;
+  `);
 
-  document.getElementById("docker-rule-search")?.addEventListener("input", (e) => {
-    window._dockerSearchQuery = e.target.value;
-    const pos = e.target.selectionStart;
-    renderDockerTab().then(() => {
-      const el = document.getElementById("docker-rule-search");
-      if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-    });
-  });
+  if (rebuilt) setVal("docker-rule-search", window._dockerSearchQuery || "");
+  updateDockerDatalists("dl-docker-containers", "dl-docker-networks", docker);
+  setVal("dk-net-internet", arrayToLines(settings.docker_network_with_internet_access));
+  setVal("dk-net-access", arrayToLines(settings.docker_network_with_access));
+  renderDockerRulesTbody();
 
-  if (canEdit) {
-    document.getElementById("docker-networks-settings-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      try {
-        await client.put("/api/firewall/settings", {
-          docker_network_with_internet_access: linesToArray(document.getElementById("dk-net-internet").value),
-          docker_network_with_access: linesToArray(document.getElementById("dk-net-access").value),
-        });
-        toast("Réseaux Docker sauvegardés", "success");
-        await renderDockerTab();
-      } catch (err) {
-        toast("Erreur sauvegarde: " + err.message, "error");
-      }
-    });
-
-    const newBtn = document.getElementById("btn-new-docker-rule");
-    if (newBtn) newBtn.addEventListener("click", () => showDockerRuleForm(null));
-
-    panel.querySelectorAll("[data-toggle-dkrule]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const rule = interRules.find((r) => r.id === btn.dataset.toggleDkrule);
-        if (!rule) return;
-        try {
-          await client.put("/api/firewall/docker-rules/" + rule.id, {
-            source_container: rule.source_container,
-            destination_container: rule.destination_container,
-            network_name: rule.network_name,
-            proto: rule.proto,
-            ports: rule.ports,
-            enabled: !rule.enabled,
-            comment: rule.comment || null,
-            sort_order: rule.sort_order ?? 0,
-          });
-          toast(rule.enabled ? "Flux désactivé" : "Flux activé", "success");
-          await renderDockerTab();
-        } catch (err) {
-          toast("Erreur bascule: " + err.message, "error");
-        }
-      });
-    });
-
-    panel.querySelectorAll("[data-edit-dkrule]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const rule = interRules.find((r) => r.id === btn.dataset.editDkrule);
-        if (rule) showDockerRuleForm(rule);
-      });
-    });
-
-    panel.querySelectorAll("[data-delete-dkrule]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!confirm("Supprimer ce flux inter-conteneurs ?")) return;
-        try {
-          await client.del("/api/firewall/docker-rules/" + btn.dataset.deleteDkrule);
-          toast("Flux supprimé", "success");
-          await renderDockerTab();
-        } catch (err) {
-          toast("Erreur suppression: " + err.message, "error");
-        }
-      });
-    });
+  const epEl = document.getElementById("docker-daemon-endpoint");
+  if (epEl) epEl.textContent = docker.endpoint || "";
+  const stEl = document.getElementById("docker-daemon-status");
+  if (stEl) {
+    stEl.innerHTML = docker.reachable
+      ? `<span class="badge badge-running">CONNECTÉ (${docker.containers.length} conteneurs, ${docker.networks.length} réseaux)</span>`
+      : `<span class="badge badge-missing">INJOIGNABLE: ${escapeHtml(docker.error || "")}</span>`;
+  }
+  const cBody = document.getElementById("docker-containers-tbody");
+  if (cBody) {
+    cBody.innerHTML = docker.containers.length ? docker.containers.map((c) => {
+      const nets = Object.entries(c.networks || {})
+        .map(([n, ip]) => `${n}: ${ip.ipv4 || "—"} ${ip.ipv6 ? "/ " + ip.ipv6 : ""}`)
+        .join(" | ");
+      return `<tr>
+        <td class="font-mono">${escapeHtml(c.name)}</td>
+        <td>${statusBadge(c.state)}</td>
+        <td class="font-mono text-sm">${escapeHtml(c.image)}</td>
+        <td class="font-mono text-sm">${escapeHtml(nets || "—")}</td>
+      </tr>`;
+    }).join("") : `<tr><td colspan="4" class="empty-state">Aucun conteneur retourné par le démon Docker.</td></tr>`;
+  }
+  const nBody = document.getElementById("docker-networks-tbody");
+  if (nBody) {
+    nBody.innerHTML = docker.networks.length ? docker.networks.map((n) => `<tr>
+      <td class="font-mono">${escapeHtml(n.name)}</td>
+      <td class="font-mono">${escapeHtml(n.driver)}</td>
+      <td class="font-mono text-sm">${escapeHtml((n.subnets || []).join(", ") || "—")}</td>
+    </tr>`).join("") : `<tr><td colspan="3" class="empty-state">Aucun réseau retourné par le démon Docker.</td></tr>`;
   }
 }
 
@@ -1082,7 +1418,7 @@ function showDockerRuleForm(existing) {
   const modal = document.getElementById("docker-rule-modal");
   const close = openEditorModal(modal, existing ? "Modifier le Flux Inter-Conteneurs" : "Nouveau Flux Inter-Conteneurs", `
     <form id="docker-rule-editor-form">
-      <div class="grid-2" style="margin-top:0.75rem;">
+      <div class="grid-2 mt-3">
         <div class="form-group">
           <label for="dkr-src">Conteneur Source (champ libre ou sélection)</label>
           <input type="text" id="dkr-src" list="dl-docker-containers" class="input-field font-mono" value="${escapeHtml(existing?.source_container || "")}" placeholder="ex: traefik" required>
@@ -1097,52 +1433,47 @@ function showDockerRuleForm(existing) {
         </div>
         <div class="form-group">
           <label for="dkr-proto">Protocole &amp; Ports (séparés par <code>;</code> si multiples)</label>
-          <div style="display:flex;gap:0.5rem;">
-            <select id="dkr-proto" class="input-field font-mono" style="width:110px;">
+          <div class="inline-pair">
+            <select id="dkr-proto" class="input-field font-mono select-proto">
               <option value="tcp" ${!existing || existing.proto === "tcp" ? "selected" : ""}>tcp</option>
               <option value="udp" ${existing?.proto === "udp" ? "selected" : ""}>udp</option>
             </select>
-            <input type="text" id="dkr-ports" class="input-field font-mono" value="${escapeHtml(existing?.ports || "")}" placeholder="ex: 8096 ou 80;443" required>
+            <input type="text" id="dkr-ports" class="input-field font-mono" value="${escapeHtml(existing?.ports || "")}" placeholder="ex: 8096 ou 80;443" aria-label="Ports" required>
           </div>
         </div>
         <div class="form-group">
           <label for="dkr-comment">Commentaire</label>
           <input type="text" id="dkr-comment" class="input-field" value="${escapeHtml(existing?.comment || "")}">
         </div>
-        <div class="form-group" style="display:flex;align-items:center;gap:1rem;padding-top:1.5rem;">
+        <div class="form-group form-inline-row form-inline-end">
           <label class="checkbox-container"><input type="checkbox" id="dkr-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Règle activée</span></label>
           <label for="dkr-order">Ordre:</label>
-          <input type="number" id="dkr-order" class="input-field font-mono" style="width:90px;" value="${existing ? existing.sort_order : 100}">
+          <input type="number" id="dkr-order" class="input-field font-mono input-order" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
-      <div class="form-actions" style="margin-top:0.75rem;">
+      <div class="form-actions mt-3">
         <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
         <button type="button" id="dkr-cancel" class="btn btn-cancel">Annuler</button>
       </div>
     </form>
   `, "dkr-cancel");
 
-  document.getElementById("docker-rule-editor-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const payload = {
-      source_container: document.getElementById("dkr-src").value.trim(),
-      destination_container: document.getElementById("dkr-dst").value.trim(),
-      network_name: document.getElementById("dkr-net").value.trim(),
+  bindEntityModalForm("docker-rule-editor-form", {
+    endpoint: "/api/firewall/docker-rules",
+    existing,
+    buildPayload: () => ({
+      source_container: getTrimmed("dkr-src"),
+      destination_container: getTrimmed("dkr-dst"),
+      network_name: getTrimmed("dkr-net"),
       proto: document.getElementById("dkr-proto").value,
-      ports: document.getElementById("dkr-ports").value.trim(),
+      ports: getTrimmed("dkr-ports"),
       enabled: document.getElementById("dkr-enabled").checked,
-      comment: document.getElementById("dkr-comment").value.trim() || null,
+      comment: getTrimmed("dkr-comment") || null,
       sort_order: Number(document.getElementById("dkr-order").value) || 0,
-    };
-    try {
-      if (existing) await client.put("/api/firewall/docker-rules/" + existing.id, payload);
-      else await client.post("/api/firewall/docker-rules", payload);
-      toast("Flux inter-conteneurs enregistré", "success");
-      close();
-      await renderDockerTab();
-    } catch (err) {
-      toast("Erreur: " + err.message, "error");
-    }
+    }),
+    successMessage: "Flux inter-conteneurs enregistré",
+    close,
+    refresh: refreshDockerRules,
   });
 }
 
@@ -1150,16 +1481,85 @@ function showDockerRuleForm(existing) {
  * Tab 3: Special Rules Editor & 3-Stage Validator (firewall.rules.special)
  * ---------------------------------------------------------------------- */
 
+function ensureSpecialRulesDelegation(panel) {
+  bindPanelDelegation(panel, {
+    onKeydown: (e) => {
+      if (e.target.id === "special-rules-textarea" && e.key === "Tab") {
+        e.preventDefault();
+        const textarea = e.target;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        textarea.value = textarea.value.substring(0, start) + "\t" + textarea.value.substring(end);
+        textarea.selectionStart = textarea.selectionEnd = start + 1;
+      }
+    },
+    onClick: async (e) => {
+      const textarea = document.getElementById("special-rules-textarea");
+      const insertBtn = e.target.closest("[data-insert-fn]");
+      if (insertBtn && textarea) {
+        const fn = cachedSpecialRulesData?.tools_functions?.[Number(insertBtn.dataset.insertFn)];
+        if (!fn) return;
+        const start = textarea.selectionStart;
+        const end = textarea.selectionEnd;
+        textarea.value = textarea.value.substring(0, start) + fn.usage + "\n" + textarea.value.substring(end);
+        textarea.focus();
+        return;
+      }
+      if (e.target.closest("#btn-validate-special") && textarea) {
+        try {
+          const report = await client.post("/api/firewall/special-rules/validate", {
+            script_content: textarea.value,
+            allow_warnings: document.getElementById("special-allow-warnings")?.checked || false,
+          });
+          const slot = document.getElementById("special-validation-slot");
+          if (slot) slot.innerHTML = renderValidationReportHtml(report);
+          toast(report.valid ? "Validation 3 étapes réussie" : "Des problèmes ont été détectés", report.valid ? "success" : "error");
+        } catch (err) {
+          toast("Erreur validation: " + err.message, "error");
+        }
+        return;
+      }
+      if (e.target.closest("#btn-save-special") && textarea && (me?.is_master || me?.can_manage_special_rules)) {
+        try {
+          const res = await client.put("/api/firewall/special-rules", {
+            script_content: textarea.value,
+            allow_warnings: document.getElementById("special-allow-warnings")?.checked || false,
+          });
+          const slot = document.getElementById("special-validation-slot");
+          if (slot) slot.innerHTML = renderValidationReportHtml(res.validation);
+          const updatedAt = document.getElementById("special-updated-at");
+          if (updatedAt && res.updated_at) updatedAt.textContent = `Dernière mise à jour : ${res.updated_at}`;
+          toast("firewall.rules.special sauvegardé avec succès", "success");
+        } catch (err) {
+          if (err.validation) {
+            const slot = document.getElementById("special-validation-slot");
+            if (slot) slot.innerHTML = renderValidationReportHtml(err.validation);
+          }
+          toast("Sauvegarde refusée: " + err.message, "error");
+        }
+      }
+    },
+  });
+}
+
 async function renderSpecialRulesTab() {
   const panel = document.getElementById("tab-special-rules");
+  if (!panel) return;
+  if (!canAccessTab(me, "special-rules")) {
+    panel.innerHTML = '<section class="card"><p class="empty-state">Missing <code>can_manage_special_rules</code> permission.</p></section>';
+    delete panel.dataset.permKey;
+    return;
+  }
+  ensureSpecialRulesDelegation(panel);
   const data = await client.get("/api/firewall/special-rules");
-  const canEdit = me.is_master || me.can_manage_special_rules;
+  cachedSpecialRulesData = data;
+  const canEdit = Boolean(me?.is_master || me?.can_manage_special_rules);
 
-  panel.innerHTML = `
+  ensurePanelShell(panel, String(canEdit), () => `
     <section class="card">
       <div class="list-header">
         <h2>Éditeur Structuré <code>firewall.rules.special</code> &amp; Vérificateur d'Intégrité</h2>
-        <div style="display:flex;gap:0.5rem;align-items:center;">
+        <div class="toolbar-group">
           <button type="button" id="btn-validate-special" class="btn btn-secondary">Vérifier l'Intégrité (3 étapes)</button>
           ${canEdit ? `<button type="button" id="btn-save-special" class="btn btn-primary">Sauvegarder .rules.special</button>` : ""}
         </div>
@@ -1168,98 +1568,56 @@ async function renderSpecialRulesTab() {
       <div class="editor-layout">
         <div>
           <div class="code-editor-wrapper">
-            <textarea id="special-rules-textarea" class="code-editor-textarea" spellcheck="false" ${canEdit ? "" : "readonly"}>${escapeHtml(data.script_content)}</textarea>
+            <textarea id="special-rules-textarea" class="code-editor-textarea" spellcheck="false" aria-label="Éditeur de règles spéciales"></textarea>
           </div>
-          <div style="display:flex;justify-content:space-between;align-items:center;margin-top:0.5rem;">
-            <label class="text-sm text-muted">
-              <input type="checkbox" id="special-allow-warnings"> Autoriser la sauvegarde malgré les avertissements <code>shellcheck</code> (si <code>bash -n</code> et variables OK)
+          <div class="special-editor-meta">
+            <label class="checkbox-container text-sm">
+              <input type="checkbox" id="special-allow-warnings">
+              <span>Autoriser la sauvegarde malgré les avertissements <code>shellcheck</code> (si <code>bash -n</code> et variables OK)</span>
             </label>
-            <span class="text-sm text-muted">Dernière mise à jour : ${escapeHtml(data.updated_at)}</span>
+            <span id="special-updated-at" class="text-sm text-muted"></span>
           </div>
-          <div id="special-validation-slot">
-            ${renderValidationReportHtml(data.validation)}
-          </div>
+          <div id="special-validation-slot"></div>
         </div>
 
-        <aside class="card" style="background:var(--bg-main);padding:1rem;">
+        <aside class="card tools-sidebar">
           <h3>Fonctions <code>firewall.tools</code></h3>
-          <p class="text-muted text-sm" style="margin-bottom:0.75rem;">
+          <p class="text-muted text-sm mb-3">
             Cliquez sur une fonction pour l'insérer dans l'éditeur à la position du curseur.
           </p>
-          <div class="tools-ref-list">
-            ${(data.tools_functions || []).map((fn, idx) => `
-              <div class="tool-fn-card">
-                <code>${escapeHtml(fn.usage)}</code>
-                <p class="text-muted text-sm">${escapeHtml(fn.description)}</p>
-                ${canEdit ? `<button type="button" class="btn btn-secondary btn-sm" style="margin-top:0.4rem;" data-insert-fn="${idx}">Insérer</button>` : ""}
-              </div>
-            `).join("")}
-          </div>
-          <details style="margin-top:1rem;">
-            <summary class="text-sm" style="cursor:pointer;color:var(--highlight);">Constantes Système Connues (${(data.known_variables || []).length})</summary>
-            <div class="font-mono text-sm" style="margin-top:0.5rem;max-height:180px;overflow-y:auto;">
-              ${(data.known_variables || []).map((v) => `$${escapeHtml(v)}`).join(", ")}
-            </div>
+          <div id="special-tools-list" class="tools-ref-list"></div>
+          <details class="mt-4">
+            <summary id="special-vars-summary" class="text-sm vars-summary"></summary>
+            <div id="special-vars-list" class="font-mono text-sm vars-list"></div>
           </details>
         </aside>
       </div>
     </section>
-  `;
+  `);
 
   const textarea = document.getElementById("special-rules-textarea");
-  textarea.addEventListener("keydown", (e) => {
-    if (e.key === "Tab") {
-      e.preventDefault();
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      textarea.value = textarea.value.substring(0, start) + "\t" + textarea.value.substring(end);
-      textarea.selectionStart = textarea.selectionEnd = start + 1;
-    }
-  });
-
-  panel.querySelectorAll("[data-insert-fn]").forEach((btn) => {
-    btn.addEventListener("click", () => {
-      const fn = data.tools_functions[Number(btn.dataset.insertFn)];
-      if (!fn) return;
-      const start = textarea.selectionStart;
-      const end = textarea.selectionEnd;
-      const snippet = fn.usage + "\n";
-      textarea.value = textarea.value.substring(0, start) + snippet + textarea.value.substring(end);
-      textarea.focus();
-    });
-  });
-
-  document.getElementById("btn-validate-special").addEventListener("click", async () => {
-    try {
-      const report = await client.post("/api/firewall/special-rules/validate", {
-        script_content: textarea.value,
-        allow_warnings: document.getElementById("special-allow-warnings").checked,
-      });
-      document.getElementById("special-validation-slot").innerHTML = renderValidationReportHtml(report);
-      toast(report.valid ? "Validation 3 étapes réussie" : "Des problèmes ont été détectés", report.valid ? "success" : "error");
-    } catch (err) {
-      toast("Erreur validation: " + err.message, "error");
-    }
-  });
-
-  const saveBtn = document.getElementById("btn-save-special");
-  if (saveBtn) {
-    saveBtn.addEventListener("click", async () => {
-      try {
-        const res = await client.put("/api/firewall/special-rules", {
-          script_content: textarea.value,
-          allow_warnings: document.getElementById("special-allow-warnings").checked,
-        });
-        document.getElementById("special-validation-slot").innerHTML = renderValidationReportHtml(res.validation);
-        toast("firewall.rules.special sauvegardé avec succès", "success");
-      } catch (err) {
-        if (err.validation) {
-          document.getElementById("special-validation-slot").innerHTML = renderValidationReportHtml(err.validation);
-        }
-        toast("Sauvegarde refusée: " + err.message, "error");
-      }
-    });
+  if (textarea) {
+    textarea.value = data.script_content || "";
+    textarea.readOnly = !canEdit;
   }
+  const updatedAt = document.getElementById("special-updated-at");
+  if (updatedAt) updatedAt.textContent = `Dernière mise à jour : ${data.updated_at || ""}`;
+  const slot = document.getElementById("special-validation-slot");
+  if (slot) slot.innerHTML = renderValidationReportHtml(data.validation);
+  const toolsList = document.getElementById("special-tools-list");
+  if (toolsList) {
+    toolsList.innerHTML = (data.tools_functions || []).map((fn, idx) => `
+      <div class="tool-fn-card">
+        <code>${escapeHtml(fn.usage)}</code>
+        <p class="text-muted text-sm">${escapeHtml(fn.description)}</p>
+        ${canEdit ? `<button type="button" class="btn btn-secondary btn-sm mt-2" data-insert-fn="${idx}">Insérer</button>` : ""}
+      </div>
+    `).join("");
+  }
+  const varsSummary = document.getElementById("special-vars-summary");
+  if (varsSummary) varsSummary.textContent = `Constantes Système Connues (${(data.known_variables || []).length})`;
+  const varsList = document.getElementById("special-vars-list");
+  if (varsList) varsList.textContent = (data.known_variables || []).map((v) => `$${v}`).join(", ");
 }
 
 function renderValidationReportHtml(v) {
@@ -1274,13 +1632,13 @@ function renderValidationReportHtml(v) {
   return `
     <div class="validation-box ${v.valid ? "valid" : "invalid"}">
       <h3>Rapport d'Intégrité en 3 Étapes : ${v.valid ? `<span class="badge badge-running">VALIDE</span>` : `<span class="badge badge-missing">ERREURS DÉTECTÉES</span>`}</h3>
-      <ul style="margin-top:0.5rem;padding-left:1.25rem;">
+      <ul class="validation-list">
         <li><strong>Étape 1 (Syntaxe <code>bash -n</code>) :</strong> ${v.bash_n_ok ? `<span class="badge badge-running">OK</span>` : `<span class="badge badge-missing">ÉCHEC</span> <pre class="font-mono text-sm">${escapeHtml(v.bash_n_output)}</pre>`}</li>
         <li><strong>Étape 2 (Analyse statique <code>shellcheck</code>) :</strong> ${v.shellcheck_ok ? `<span class="badge badge-running">OK (${(v.shellcheck_issues || []).length} notes)</span>` : `<span class="badge badge-stopped">erreurs shellcheck</span>`}
-          ${scList ? `<ul style="margin-top:0.25rem;">${scList}</ul>` : ""}
+          ${scList ? `<ul class="validation-sublist">${scList}</ul>` : ""}
         </li>
         <li><strong>Étape 3 (Résolution des variables <code>$CHAIN*</code> / <code>$IPS*</code> sur ${v.known_constants_count} constantes connues) :</strong> ${v.variables_ok ? `<span class="badge badge-running">OK (0 variable inconnue)</span>` : `<span class="badge badge-missing">${(v.undefined_variables || []).length} variable(s) non définie(s)</span>`}
-          ${undefList ? `<ul style="margin-top:0.25rem;">${undefList}</ul>` : ""}
+          ${undefList ? `<ul class="validation-sublist">${undefList}</ul>` : ""}
         </li>
       </ul>
     </div>
@@ -1291,21 +1649,126 @@ function renderValidationReportHtml(v) {
  * Tab 4: Blocklists (firewall.get.list)
  * ---------------------------------------------------------------------- */
 
+function ensureBlocklistsDelegation(panel) {
+  bindPanelDelegation(panel, {
+    onInput: (e) => {
+      if (e.target.id === "blocklist-search") {
+        window._blocklistSearchQuery = e.target.value;
+        renderBlocklistsTbody();
+      }
+    },
+    onClick: async (e) => {
+      if (!(me?.is_master || me?.can_manage_blocklists)) return;
+      if (e.target.closest("#btn-new-blocklist")) {
+        showBlocklistForm(null);
+        return;
+      }
+      const toggleBtn = e.target.closest("[data-toggle-bl]");
+      if (toggleBtn) {
+        const item = cachedBlocklistsData.items.find((x) => x.id === toggleBtn.dataset.toggleBl);
+        if (!item) return;
+        submitAndRefresh({
+          action: () => client.put(`/api/firewall/blocklists/${item.id}`, {
+            name: item.name,
+            url: item.url,
+            description: item.description || null,
+            enabled: !item.enabled,
+            sort_order: item.sort_order ?? 0,
+          }),
+          successMessage: item.enabled ? "Blocklist désactivée" : "Blocklist activée",
+          errorPrefix: "Erreur bascule: ",
+          refresh: renderBlocklistsTab,
+        });
+        return;
+      }
+      const testBtn = e.target.closest("[data-test-bl]");
+      if (testBtn) {
+        testBtn.disabled = true;
+        testBtn.textContent = "Test...";
+        try {
+          const res = await client.post(`/api/firewall/blocklists/${testBtn.dataset.testBl}/test`);
+          toast(`${res.name}: ${res.message}`, res.valid ? "success" : "error");
+          await renderBlocklistsTab();
+        } catch (err) {
+          toast("Erreur test URL: " + err.message, "error");
+          testBtn.disabled = false;
+          testBtn.textContent = "Tester l'URL";
+        }
+        return;
+      }
+      const editBtn = e.target.closest("[data-edit-bl]");
+      if (editBtn) {
+        const item = cachedBlocklistsData.items.find((x) => x.id === editBtn.dataset.editBl);
+        if (item) showBlocklistForm(item);
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-bl]");
+      if (delBtn && confirm("Supprimer cette liste de blocage ?")) {
+        submitAndRefresh({
+          action: () => client.del(`/api/firewall/blocklists/${delBtn.dataset.deleteBl}`),
+          successMessage: "Blocklist supprimée",
+          errorPrefix: "Erreur suppression: ",
+          refresh: renderBlocklistsTab,
+        });
+      }
+    },
+  });
+}
+
+function renderBlocklistsTbody() {
+  const canEdit = me?.is_master || me?.can_manage_blocklists;
+  const q = (window._blocklistSearchQuery || "").toLowerCase();
+  const visibleItems = q
+    ? cachedBlocklistsData.items.filter((b) => `${b.name} ${b.url} ${b.description || ""}`.toLowerCase().includes(q))
+    : cachedBlocklistsData.items;
+  const tbody = document.getElementById("blocklists-tbody");
+  if (!tbody) return;
+  tbody.innerHTML = visibleItems.length ? visibleItems.map((b) => `
+    <tr>
+      <td class="font-mono">${escapeHtml(b.name)}</td>
+      <td class="font-mono text-sm">${escapeHtml(b.url)}</td>
+      <td>${renderToggleBadge(b.enabled, canEdit, "data-toggle-bl", b.id)}</td>
+      <td>
+        ${b.last_test_ok === true
+          ? `<span class="badge badge-running">OK (${b.last_test_entries || 0} IPs)</span>`
+          : b.last_test_ok === false
+          ? `<span class="badge badge-missing">ÉCHEC</span>`
+          : `<span class="text-muted text-sm">Non testé</span>`}
+      </td>
+      <td class="text-muted text-sm">${escapeHtml(b.description || "—")}</td>
+      <td class="row-actions">
+        ${canEdit ? `<div class="row-actions-group">
+          <button type="button" class="btn btn-secondary btn-sm" data-test-bl="${escapeHtml(b.id)}">Tester l'URL</button>
+          <button type="button" class="btn btn-secondary btn-sm" data-edit-bl="${escapeHtml(b.id)}">Éditer</button>
+          <button type="button" class="btn btn-danger btn-sm" data-delete-bl="${escapeHtml(b.id)}">Suppr.</button>
+        </div>` : "—"}
+      </td>
+    </tr>`).join("") : `<tr><td colspan="6" class="empty-state">Aucune blocklist pour ce filtre.</td></tr>`;
+}
+
 async function renderBlocklistsTab() {
   const panel = document.getElementById("tab-blocklists");
+  if (!panel) return;
+  if (!canAccessTab(me, "blocklists")) {
+    panel.innerHTML = '<section class="card"><p class="empty-state">Missing <code>can_manage_blocklists</code> permission.</p></section>';
+    delete panel.dataset.permKey;
+    return;
+  }
+  ensureBlocklistsDelegation(panel);
   const data = await client.get("/api/firewall/blocklists");
-  const canEdit = me.is_master || me.can_manage_blocklists;
+  cachedBlocklistsData = data;
+  const canEdit = Boolean(me?.is_master || me?.can_manage_blocklists);
 
-  panel.innerHTML = `
+  const rebuilt = ensurePanelShell(panel, String(canEdit), () => `
     <section class="card">
       <div class="list-header">
         <h2>Listes de Blocage IP (<code>firewall.get.list</code>)</h2>
-        <div style="display:flex;gap:0.5rem;align-items:center;flex-wrap:wrap;">
-          <input type="text" id="blocklist-search" class="input-field" style="width:270px;" placeholder="Filtrer nom, URL..." value="${escapeHtml(window._blocklistSearchQuery || "")}">
+        <div class="toolbar-group">
+          <input type="text" id="blocklist-search" class="input-field search-input" placeholder="Filtrer nom, URL..." aria-label="Filtrer les listes de blocage">
           ${canEdit ? `<button type="button" id="btn-new-blocklist" class="btn btn-primary">+ Ajouter une Liste d'IPs</button>` : ""}
         </div>
       </div>
-      <p class="text-muted text-sm" style="margin-bottom:1rem;">
+      <p class="text-muted text-sm mb-4">
         Chaque entrée active génère un appel <code>generate_list "&lt;URL&gt;" "&lt;nom&gt;" &amp;</code>. Les flux nécessitant une authentification JSON complexe (comme AbuseIPDB) sont ingérés par <code>simply_ip_sync</code> et exposés en liste brute sans authentification par <code>simply_ip_exporter</code>.
       </p>
       <div class="table-container">
@@ -1320,126 +1783,28 @@ async function renderBlocklistsTab() {
               <th>Actions</th>
             </tr>
           </thead>
-          <tbody>
-            ${(() => {
-              const q = (window._blocklistSearchQuery || "").toLowerCase();
-              const visibleItems = q
-                ? data.items.filter((b) => `${b.name} ${b.url} ${b.description || ""}`.toLowerCase().includes(q))
-                : data.items;
-              return visibleItems.length ? visibleItems.map((b) => {
-                const toggleBadge = canEdit
-                  ? `<button type="button" class="badge badge-toggle ${b.enabled ? "badge-running" : "badge-stopped"}" data-toggle-bl="${escapeHtml(b.id)}" title="Cliquer pour activer/désactiver en 1 clic">${b.enabled ? "OUI" : "NON"}</button>`
-                  : (b.enabled ? `<span class="badge badge-running">OUI</span>` : `<span class="badge badge-stopped">NON</span>`);
-                return `
-                  <tr>
-                    <td class="font-mono">${escapeHtml(b.name)}</td>
-                    <td class="font-mono text-sm">${escapeHtml(b.url)}</td>
-                    <td>${toggleBadge}</td>
-                    <td>
-                      ${b.last_test_ok === true
-                        ? `<span class="badge badge-running">OK (${b.last_test_entries || 0} IPs)</span>`
-                        : b.last_test_ok === false
-                        ? `<span class="badge badge-missing">ÉCHEC</span>`
-                        : `<span class="text-muted text-sm">Non testé</span>`}
-                    </td>
-                    <td class="text-muted text-sm">${escapeHtml(b.description || "—")}</td>
-                    <td class="row-actions">
-                      ${canEdit ? `<div class="row-actions-group">
-                        <button type="button" class="btn btn-secondary btn-sm" data-test-bl="${escapeHtml(b.id)}">Tester l'URL</button>
-                        <button type="button" class="btn btn-secondary btn-sm" data-edit-bl="${escapeHtml(b.id)}">Éditer</button>
-                        <button type="button" class="btn btn-danger btn-sm" data-delete-bl="${escapeHtml(b.id)}">Suppr.</button>
-                      </div>` : "—"}
-                    </td>
-                  </tr>`;
-              }).join("") : `<tr><td colspan="6" class="empty-state">Aucune blocklist pour ce filtre.</td></tr>`;
-            })()}
-          </tbody>
+          <tbody id="blocklists-tbody"></tbody>
         </table>
       </div>
     </section>
 
-    <section class="card" style="margin-top:1.5rem;">
+    <section class="card mt-6">
       <h2>Aperçu du Fichier <code>firewall.get.list</code> Généré</h2>
-      <pre class="code-preview">${escapeHtml(data.script_preview)}</pre>
+      <pre id="blocklists-preview" class="code-preview"></pre>
     </section>
-  `;
+  `);
 
-  document.getElementById("blocklist-search")?.addEventListener("input", (e) => {
-    window._blocklistSearchQuery = e.target.value;
-    const pos = e.target.selectionStart;
-    renderBlocklistsTab().then(() => {
-      const el = document.getElementById("blocklist-search");
-      if (el) { el.focus(); el.setSelectionRange(pos, pos); }
-    });
-  });
-
-  if (canEdit) {
-    const newBtn = document.getElementById("btn-new-blocklist");
-    if (newBtn) newBtn.addEventListener("click", () => showBlocklistForm(null));
-
-    panel.querySelectorAll("[data-toggle-bl]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        const item = data.items.find((x) => x.id === btn.dataset.toggleBl);
-        if (!item) return;
-        try {
-          await client.put(`/api/firewall/blocklists/${item.id}`, {
-            name: item.name,
-            url: item.url,
-            description: item.description || null,
-            enabled: !item.enabled,
-            sort_order: item.sort_order ?? 0,
-          });
-          toast(item.enabled ? "Blocklist désactivée" : "Blocklist activée", "success");
-          await renderBlocklistsTab();
-        } catch (err) {
-          toast("Erreur bascule: " + err.message, "error");
-        }
-      });
-    });
-
-    panel.querySelectorAll("[data-test-bl]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        btn.disabled = true;
-        btn.textContent = "Test...";
-        try {
-          const res = await client.post(`/api/firewall/blocklists/${btn.dataset.testBl}/test`);
-          toast(`${res.name}: ${res.message}`, res.valid ? "success" : "error");
-          await renderBlocklistsTab();
-        } catch (err) {
-          toast("Erreur test URL: " + err.message, "error");
-          btn.disabled = false;
-          btn.textContent = "Tester l'URL";
-        }
-      });
-    });
-
-    panel.querySelectorAll("[data-edit-bl]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const item = data.items.find((x) => x.id === btn.dataset.editBl);
-        if (item) showBlocklistForm(item);
-      });
-    });
-
-    panel.querySelectorAll("[data-delete-bl]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!confirm("Supprimer cette liste de blocage ?")) return;
-        try {
-          await client.del(`/api/firewall/blocklists/${btn.dataset.deleteBl}`);
-          toast("Blocklist supprimée", "success");
-          await renderBlocklistsTab();
-        } catch (err) {
-          toast("Erreur suppression: " + err.message, "error");
-        }
-      });
-    });
-  }
+  if (rebuilt) setVal("blocklist-search", window._blocklistSearchQuery || "");
+  renderBlocklistsTbody();
+  const preview = document.getElementById("blocklists-preview");
+  if (preview) preview.textContent = data.script_preview || "";
 }
 
 function showBlocklistForm(existing) {
   const modal = document.getElementById("blocklist-modal");
   const close = openEditorModal(modal, existing ? "Modifier la Blocklist" : "Nouvelle Blocklist", `
     <form id="blocklist-editor-form">
-      <div class="grid-2" style="margin-top:0.75rem;">
+      <div class="grid-2 mt-3">
         <div class="form-group">
           <label for="bl-name">Nom de Liste (2e argument de <code>generate_list</code>)</label>
           <input type="text" id="bl-name" class="input-field font-mono" value="${escapeHtml(existing?.name || "")}" placeholder="ex: abuseipdb_exporter ou drop_v4" required>
@@ -1452,37 +1817,32 @@ function showBlocklistForm(existing) {
           <label for="bl-desc">Description</label>
           <input type="text" id="bl-desc" class="input-field" value="${escapeHtml(existing?.description || "")}">
         </div>
-        <div class="form-group" style="display:flex;align-items:center;gap:1rem;padding-top:1.5rem;">
+        <div class="form-group form-inline-row form-inline-end">
           <label class="checkbox-container"><input type="checkbox" id="bl-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Activer dans <code>firewall.get.list</code></span></label>
           <label for="bl-order">Ordre:</label>
-          <input type="number" id="bl-order" class="input-field font-mono" style="width:90px;" value="${existing ? existing.sort_order : 100}">
+          <input type="number" id="bl-order" class="input-field font-mono input-order" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
-      <div class="form-actions" style="margin-top:0.75rem;">
+      <div class="form-actions mt-3">
         <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
         <button type="button" id="bl-cancel" class="btn btn-cancel">Annuler</button>
       </div>
     </form>
   `, "bl-cancel");
 
-  document.getElementById("blocklist-editor-form").addEventListener("submit", async (e) => {
-    e.preventDefault();
-    const payload = {
-      name: document.getElementById("bl-name").value.trim(),
-      url: document.getElementById("bl-url").value.trim(),
-      description: document.getElementById("bl-desc").value.trim() || null,
+  bindEntityModalForm("blocklist-editor-form", {
+    endpoint: "/api/firewall/blocklists",
+    existing,
+    buildPayload: () => ({
+      name: getTrimmed("bl-name"),
+      url: getTrimmed("bl-url"),
+      description: getTrimmed("bl-desc") || null,
       enabled: document.getElementById("bl-enabled").checked,
       sort_order: Number(document.getElementById("bl-order").value) || 0,
-    };
-    try {
-      if (existing) await client.put(`/api/firewall/blocklists/${existing.id}`, payload);
-      else await client.post("/api/firewall/blocklists", payload);
-      toast("Blocklist enregistrée", "success");
-      close();
-      await renderBlocklistsTab();
-    } catch (err) {
-      toast("Erreur: " + err.message, "error");
-    }
+    }),
+    successMessage: "Blocklist enregistrée",
+    close,
+    refresh: renderBlocklistsTab,
   });
 }
 
@@ -1490,20 +1850,107 @@ function showBlocklistForm(existing) {
  * Tab 5: Preview, Disk Generation & simply_hook_executor Integration
  * ---------------------------------------------------------------------- */
 
+function ensureDeployDelegation(panel) {
+  bindPanelDelegation(panel, {
+    onSubmit: (e) => {
+      if (e.target.id !== "deploy-config-form") return;
+      e.preventDefault();
+      if (!(me?.is_master || me?.can_manage_settings)) return;
+      const payload = {
+        output_dir: getTrimmed("dp-output-dir"),
+        docker_endpoint: getTrimmed("dp-docker-endpoint"),
+        tools_script_path: getTrimmed("dp-tools-path"),
+        hook_executor_url: getTrimmed("dp-hook-url"),
+        hook_reload_name: getTrimmed("dp-hook-reload"),
+        hook_update_containers_name: getTrimmed("dp-hook-update"),
+      };
+      const keyVal = getTrimmed("dp-hook-key");
+      if (keyVal) payload.hook_executor_api_key = keyVal;
+      const secretVal = getTrimmed("dp-hook-secret");
+      if (secretVal) payload.hook_executor_signing_secret = secretVal;
+      submitAndRefresh({
+        action: () => client.put("/api/firewall/settings", payload),
+        successMessage: "Configuration déploiement & Hook Executor sauvegardée",
+        errorPrefix: "Erreur sauvegarde: ",
+        refresh: renderDeployTab,
+      });
+    },
+    onClick: async (e) => {
+      if (!(me?.is_master || me?.can_deploy_and_reload)) return;
+      if (e.target.closest("#btn-generate-files")) {
+        await submitAndRefresh({
+          action: () => client.post("/api/firewall/generate"),
+          errorPrefix: "Erreur génération: ",
+          refresh: () => (activeTab === "deploy" ? renderDeployTab() : null),
+          onSuccess: (res) => toast(
+            `Fichiers générés dans ${res.bundle.output_dir} (${res.bundle.active_docker_inter_rules} flux Docker actifs, ${res.bundle.skipped_docker_inter_rules} inactifs ignorés)`,
+            "success"
+          ),
+        });
+        return;
+      }
+      if (e.target.closest("#btn-reload-fw")) {
+        await submitAndRefresh({
+          action: () => client.post("/api/firewall/reload"),
+          errorPrefix: "Erreur reload firewall: ",
+          onSuccess: (res) => toast(`Firewall rechargé via simply_hook_executor (${res.hook_name}, HTTP ${res.status_code})`, "success"),
+        });
+        return;
+      }
+      if (e.target.closest("#btn-generate-and-reload")) {
+        await submitAndRefresh({
+          action: () => client.post("/api/firewall/generate-and-reload"),
+          errorPrefix: "Erreur Générer & Appliquer: ",
+          refresh: () => (activeTab === "deploy" ? renderDeployTab() : null),
+          onSuccess: notifyGenerateAndReload,
+        });
+        return;
+      }
+      if (e.target.closest("#btn-deploy-import")) {
+        if (!confirm("Ré-importer les fichiers de référence depuis example/MainServ/etc_firewall ?")) return;
+        await submitAndRefresh({
+          action: () => client.post("/api/firewall/import", {}),
+          errorPrefix: "Erreur import: ",
+          refresh: renderDeployTab,
+          onSuccess: (summary) => toast(
+            `Import terminé: ${summary.zone_rules_imported} zones, ${summary.docker_inter_rules_imported} flux Docker, ${summary.blocklists_imported} blocklists`,
+            "success"
+          ),
+        });
+        return;
+      }
+      if (e.target.closest("#btn-deploy-update-containers")) {
+        await submitAndRefresh({
+          action: () => client.post("/api/firewall/update-containers"),
+          errorPrefix: "Erreur hook mise à jour conteneurs: ",
+          onSuccess: (res) => toast(`Hook '${res.hook_name}' exécuté (HTTP ${res.status_code})`, "success"),
+        });
+      }
+    },
+  });
+}
+
 async function renderDeployTab() {
   const panel = document.getElementById("tab-deploy");
-  const canEditSettings = me.is_master || me.can_manage_settings;
-  const canDeploy = me.is_master || me.can_deploy_and_reload;
+  if (!panel) return;
+  if (!canAccessTab(me, "deploy")) {
+    panel.innerHTML = '<section class="card"><p class="empty-state">Missing <code>can_deploy_and_reload</code> or <code>can_manage_settings</code> permission.</p></section>';
+    delete panel.dataset.permKey;
+    return;
+  }
+  ensureDeployDelegation(panel);
+  const canEditSettings = Boolean(me?.is_master || me?.can_manage_settings);
+  const canDeploy = Boolean(me?.is_master || me?.can_deploy_and_reload);
   const [settings, preview] = await Promise.all([
     canEditSettings ? client.get("/api/firewall/settings").catch(() => ({})) : Promise.resolve({}),
     client.get("/api/firewall/preview"),
   ]);
 
-  panel.innerHTML = `
-    <section class="card" style="margin-bottom:1.5rem;">
+  ensurePanelShell(panel, `${canEditSettings}:${canDeploy}`, () => `
+    <section class="card">
       <div class="list-header">
         <h2>Actions de Déploiement &amp; Reload Firewall</h2>
-        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+        <div class="toolbar-group">
           ${canDeploy ? `
             <button id="btn-generate-files" type="button" class="btn btn-secondary btn-sm" title="Atomically write firewall.settings, firewall.rules.special and firewall.get.list to disk">Generate Files</button>
             <button id="btn-reload-fw" type="button" class="btn btn-secondary btn-sm" title="Trigger simply_hook_executor to reload the firewall">Reload Firewall</button>
@@ -1518,7 +1965,7 @@ async function renderDeployTab() {
     <section class="card">
       <div class="list-header">
         <h2>Configuration Déploiement, Démon Docker &amp; <code>simply_hook_executor</code></h2>
-        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+        <div class="toolbar-group">
           ${canDeploy ? `
             <button type="button" id="btn-deploy-import" class="btn btn-secondary btn-sm">Importer /example</button>
             <button type="button" id="btn-deploy-update-containers" class="btn btn-secondary btn-sm">Hook: Mettre à jour les Conteneurs</button>
@@ -1529,45 +1976,45 @@ async function renderDeployTab() {
         <div class="grid-2">
           <div class="form-group">
             <label for="dp-output-dir">Répertoire Cible sur Disque (<code>output_dir</code>)</label>
-            <input type="text" id="dp-output-dir" class="input-field font-mono" value="${escapeHtml(settings.output_dir || preview.output_dir || "")}" required>
+            <input type="text" id="dp-output-dir" class="input-field font-mono" required>
           </div>
           <div class="form-group">
             <label for="dp-docker-endpoint">Endpoint Démon Docker (<code>unix:///var/run/docker.sock</code> ou <code>http://...:2375</code>)</label>
-            <input type="text" id="dp-docker-endpoint" class="input-field font-mono" value="${escapeHtml(settings.docker_endpoint || "")}" required>
+            <input type="text" id="dp-docker-endpoint" class="input-field font-mono" required>
           </div>
           <div class="form-group">
             <label for="dp-tools-path">Chemin de référence <code>firewall.tools</code></label>
-            <input type="text" id="dp-tools-path" class="input-field font-mono" value="${escapeHtml(settings.tools_script_path || "")}" required>
+            <input type="text" id="dp-tools-path" class="input-field font-mono" required>
           </div>
           <div class="form-group">
             <label for="dp-hook-url">URL de <code>simply_hook_executor</code></label>
-            <input type="text" id="dp-hook-url" class="input-field font-mono" value="${escapeHtml(settings.hook_executor_url || "")}" placeholder="http://127.0.0.1:8080">
+            <input type="text" id="dp-hook-url" class="input-field font-mono" placeholder="http://127.0.0.1:8080">
           </div>
           <div class="form-group">
-            <label for="dp-hook-key">API Key <code>simply_hook_executor</code> ${settings.has_hook_api_key ? `<span class="badge badge-running">Configurée (chiffrée)</span>` : `<span class="badge badge-stopped">Non configurée</span>`}</label>
+            <label for="dp-hook-key">API Key <code>simply_hook_executor</code> <span id="dp-hook-key-status" class="badge"></span></label>
             <input type="password" id="dp-hook-key" class="input-field font-mono" placeholder="Laisser vide pour conserver la clé actuelle">
           </div>
           <div class="form-group">
-            <label for="dp-hook-secret">Signing Secret <code>simply_hook_executor</code> ${settings.has_hook_signing_secret ? `<span class="badge badge-running">Configuré (chiffré)</span>` : `<span class="badge badge-stopped">Non configuré</span>`}</label>
+            <label for="dp-hook-secret">Signing Secret <code>simply_hook_executor</code> <span id="dp-hook-secret-status" class="badge"></span></label>
             <input type="password" id="dp-hook-secret" class="input-field font-mono" placeholder="Laisser vide pour conserver le secret actuel">
           </div>
           <div class="form-group">
             <label for="dp-hook-reload">Nom du Hook de Reload Firewall</label>
-            <input type="text" id="dp-hook-reload" class="input-field font-mono" value="${escapeHtml(settings.hook_reload_name || "")}" required>
+            <input type="text" id="dp-hook-reload" class="input-field font-mono" required>
           </div>
           <div class="form-group">
             <label for="dp-hook-update">Nom du Hook de Mise à jour Conteneurs</label>
-            <input type="text" id="dp-hook-update" class="input-field font-mono" value="${escapeHtml(settings.hook_update_containers_name || "")}" required>
+            <input type="text" id="dp-hook-update" class="input-field font-mono" required>
           </div>
         </div>
-        <button type="submit" class="btn btn-primary" style="margin-top:0.75rem;">Sauvegarder la Configuration d'Exécution</button>
+        <button type="submit" class="btn btn-primary mt-3">Sauvegarder la Configuration d'Exécution</button>
       </form>
     </section>
     ` : (canDeploy ? `
     <section class="card">
       <div class="list-header">
         <h2>Actions Complémentaires</h2>
-        <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+        <div class="toolbar-group">
           <button type="button" id="btn-deploy-import" class="btn btn-secondary btn-sm">Importer /example</button>
           <button type="button" id="btn-deploy-update-containers" class="btn btn-secondary btn-sm">Hook: Mettre à jour les Conteneurs</button>
         </div>
@@ -1575,140 +2022,136 @@ async function renderDeployTab() {
     </section>
     ` : "")}
 
-    <section class="card" style="margin-top:1.5rem;">
+    <section class="card mt-6">
       <div class="list-header">
         <h2>Aperçu en Temps Réel des 3 Fichiers Générés</h2>
-        <div>
-          <span class="badge ${preview.docker_filter_active ? "badge-running" : "badge-unknown"}">
-            Filtrage Docker Live: ${preview.docker_filter_active ? "ACTIF" : "DÉMON INJOIGNABLE (toutes règles actives incluses)"}
-          </span>
-          <span class="badge">Flux Docker: ${preview.active_docker_inter_rules} actifs / ${preview.skipped_docker_inter_rules} omis</span>
-          <span class="badge">Zones: ${preview.active_zone_rules} actives / ${preview.skipped_zone_rules} omises</span>
+        <div class="toolbar-group">
+          <span id="deploy-docker-filter-badge" class="badge"></span>
+          <span id="deploy-docker-counts-badge" class="badge"></span>
+          <span id="deploy-zone-counts-badge" class="badge"></span>
         </div>
       </div>
 
-      <h3 style="margin-top:1rem;">1. <code>${escapeHtml(preview.output_dir)}/firewall.settings</code></h3>
-      <pre class="code-preview">${escapeHtml(preview.firewall_settings)}</pre>
+      <h3 class="deploy-preview-heading-first">1. <code id="deploy-output-dir-1"></code></h3>
+      <pre id="deploy-preview-settings" class="code-preview"></pre>
 
-      <h3 style="margin-top:1.25rem;">2. <code>${escapeHtml(preview.output_dir)}/firewall.rules.special</code></h3>
-      <pre class="code-preview">${escapeHtml(preview.firewall_rules_special)}</pre>
+      <h3 class="deploy-preview-heading">2. <code id="deploy-output-dir-2"></code></h3>
+      <pre id="deploy-preview-special" class="code-preview"></pre>
 
-      <h3 style="margin-top:1.25rem;">3. <code>${escapeHtml(preview.output_dir)}/firewall.get.list</code></h3>
-      <pre class="code-preview">${escapeHtml(preview.firewall_get_list || "")}</pre>
+      <h3 class="deploy-preview-heading">3. <code id="deploy-output-dir-3"></code></h3>
+      <pre id="deploy-preview-get-list" class="code-preview"></pre>
     </section>
-  `;
+  `);
 
   if (canEditSettings) {
-    document.getElementById("deploy-config-form").addEventListener("submit", async (e) => {
-      e.preventDefault();
-      const payload = {
-        output_dir: document.getElementById("dp-output-dir").value.trim(),
-        docker_endpoint: document.getElementById("dp-docker-endpoint").value.trim(),
-        tools_script_path: document.getElementById("dp-tools-path").value.trim(),
-        hook_executor_url: document.getElementById("dp-hook-url").value.trim(),
-        hook_reload_name: document.getElementById("dp-hook-reload").value.trim(),
-        hook_update_containers_name: document.getElementById("dp-hook-update").value.trim(),
-      };
-      const keyVal = document.getElementById("dp-hook-key").value.trim();
-      if (keyVal) payload.hook_executor_api_key = keyVal;
-      const secretVal = document.getElementById("dp-hook-secret").value.trim();
-      if (secretVal) payload.hook_executor_signing_secret = secretVal;
-      try {
-        await client.put("/api/firewall/settings", payload);
-        toast("Configuration déploiement & Hook Executor sauvegardée", "success");
-        await renderDeployTab();
-      } catch (err) {
-        toast("Erreur sauvegarde: " + err.message, "error");
-      }
-    });
-  }
+    setVal("dp-output-dir", settings.output_dir || preview.output_dir || "");
+    setVal("dp-docker-endpoint", settings.docker_endpoint || "");
+    setVal("dp-tools-path", settings.tools_script_path || "");
+    setVal("dp-hook-url", settings.hook_executor_url || "");
+    setVal("dp-hook-key", "");
+    setVal("dp-hook-secret", "");
+    setVal("dp-hook-reload", settings.hook_reload_name || "");
+    setVal("dp-hook-update", settings.hook_update_containers_name || "");
 
-  if (canDeploy) {
-    const genBtn = document.getElementById("btn-generate-files");
-    if (genBtn) {
-      genBtn.addEventListener("click", async () => {
-        try {
-          const res = await client.post("/api/firewall/generate");
-          toast(
-            `Fichiers générés dans ${res.bundle.output_dir} (${res.bundle.active_docker_inter_rules} flux Docker actifs, ${res.bundle.skipped_docker_inter_rules} inactifs ignorés)`,
-            "success"
-          );
-          if (activeTab === "deploy") await renderDeployTab();
-        } catch (err) {
-          toast("Erreur génération: " + err.message, "error");
-        }
-      });
+    const keySt = document.getElementById("dp-hook-key-status");
+    if (keySt) {
+      keySt.className = `badge ${settings.has_hook_api_key ? "badge-running" : "badge-stopped"}`;
+      keySt.textContent = settings.has_hook_api_key ? "Configurée (chiffrée)" : "Non configurée";
     }
-
-    const relBtn = document.getElementById("btn-reload-fw");
-    if (relBtn) {
-      relBtn.addEventListener("click", async () => {
-        try {
-          const res = await client.post("/api/firewall/reload");
-          toast(`Firewall rechargé via simply_hook_executor (${res.hook_name}, HTTP ${res.status_code})`, "success");
-        } catch (err) {
-          toast("Erreur reload firewall: " + err.message, "error");
-        }
-      });
-    }
-
-    const genAndRelBtn = document.getElementById("btn-generate-and-reload");
-    if (genAndRelBtn) {
-      genAndRelBtn.addEventListener("click", async () => {
-        try {
-          const res = await client.post("/api/firewall/generate-and-reload");
-          toast(
-            `Généré (${res.files_written.length} fichiers) & appliqué via '${res.hook_result.hook_name}' (HTTP ${res.hook_result.status_code})`,
-            "success"
-          );
-          if (activeTab === "deploy") await renderDeployTab();
-        } catch (err) {
-          toast("Erreur Générer & Appliquer: " + err.message, "error");
-        }
-      });
-    }
-
-    const impBtn = document.getElementById("btn-deploy-import");
-    if (impBtn) {
-      impBtn.addEventListener("click", async () => {
-        if (!confirm("Ré-importer les fichiers de référence depuis example/MainServ/etc_firewall ?")) return;
-        try {
-          const summary = await client.post("/api/firewall/import", {});
-          toast(
-            `Import terminé: ${summary.zone_rules_imported} zones, ${summary.docker_inter_rules_imported} flux Docker, ${summary.blocklists_imported} blocklists`,
-            "success"
-          );
-          await renderDeployTab();
-        } catch (err) {
-          toast("Erreur import: " + err.message, "error");
-        }
-      });
-    }
-
-    const updBtn = document.getElementById("btn-deploy-update-containers");
-    if (updBtn) {
-      updBtn.addEventListener("click", async () => {
-        try {
-          const res = await client.post("/api/firewall/update-containers");
-          toast(`Hook '${res.hook_name}' exécuté (HTTP ${res.status_code})`, "success");
-        } catch (err) {
-          toast("Erreur hook mise à jour conteneurs: " + err.message, "error");
-        }
-      });
+    const secSt = document.getElementById("dp-hook-secret-status");
+    if (secSt) {
+      secSt.className = `badge ${settings.has_hook_signing_secret ? "badge-running" : "badge-stopped"}`;
+      secSt.textContent = settings.has_hook_signing_secret ? "Configuré (chiffré)" : "Non configuré";
     }
   }
+
+  const filterBadge = document.getElementById("deploy-docker-filter-badge");
+  if (filterBadge) {
+    filterBadge.className = `badge ${preview.docker_filter_active ? "badge-running" : "badge-unknown"}`;
+    filterBadge.textContent = `Filtrage Docker Live: ${preview.docker_filter_active ? "ACTIF" : "DÉMON INJOIGNABLE (toutes règles actives incluses)"}`;
+  }
+  const dkCounts = document.getElementById("deploy-docker-counts-badge");
+  if (dkCounts) dkCounts.textContent = `Flux Docker: ${preview.active_docker_inter_rules} actifs / ${preview.skipped_docker_inter_rules} omis`;
+  const zCounts = document.getElementById("deploy-zone-counts-badge");
+  if (zCounts) zCounts.textContent = `Zones: ${preview.active_zone_rules} actives / ${preview.skipped_zone_rules} omises`;
+
+  const outDir = preview.output_dir || "";
+  [
+    ["deploy-output-dir-1", `${outDir}/firewall.settings`, "deploy-preview-settings", preview.firewall_settings || ""],
+    ["deploy-output-dir-2", `${outDir}/firewall.rules.special`, "deploy-preview-special", preview.firewall_rules_special || ""],
+    ["deploy-output-dir-3", `${outDir}/firewall.get.list`, "deploy-preview-get-list", preview.firewall_get_list || ""],
+  ].forEach(([pathId, pathText, preId, content]) => {
+    const pathEl = document.getElementById(pathId);
+    if (pathEl) pathEl.textContent = pathText;
+    const preEl = document.getElementById(preId);
+    if (preEl) preEl.textContent = content;
+  });
 }
 
 /* ---------------------------------------------------------------------- *
  * Tab 6: API Keys & Permissions
  * ---------------------------------------------------------------------- */
 
+function ensureKeysDelegation(panel) {
+  bindPanelDelegation(panel, {
+    onClick: (e) => {
+      if (!(me?.is_master || me?.can_manage_keys)) return;
+      if (e.target.closest("#new-key-btn")) {
+        showKeyForm(null);
+        return;
+      }
+      const editBtn = e.target.closest("[data-edit-key]");
+      if (editBtn) {
+        const target = cachedKeys.find((k) => k.id === editBtn.dataset.editKey);
+        if (target) showKeyForm(target);
+        return;
+      }
+      const rotKeyBtn = e.target.closest("[data-rotate-key]");
+      if (rotKeyBtn && confirm("Rotate this API key? The previous key will stop working immediately.")) {
+        submitAndRefresh({
+          action: () => client.post(`/api/keys/${rotKeyBtn.dataset.rotateKey}/rotate`),
+          errorPrefix: "Rotate failed: ",
+          refresh: renderKeysTab,
+          onSuccess: (res) => showIssuedSecretBanner("Key Rotated", res.raw_key || res.plaintext_key || res.api_key, null),
+        });
+        return;
+      }
+      const rotSecBtn = e.target.closest("[data-rotate-secret]");
+      if (rotSecBtn && confirm("Rotate this key's HMAC signing secret?")) {
+        submitAndRefresh({
+          action: () => client.post(`/api/keys/${rotSecBtn.dataset.rotateSecret}/rotate-secret`),
+          errorPrefix: "Rotate secret failed: ",
+          onSuccess: (res) => showIssuedSecretBanner("Rotated Signing Secret", null, res.signing_secret),
+        });
+        return;
+      }
+      const delBtn = e.target.closest("[data-delete-key]");
+      if (delBtn && confirm("Revoke and delete this API key?")) {
+        submitAndRefresh({
+          action: () => client.del(`/api/keys/${delBtn.dataset.deleteKey}`),
+          successMessage: "API key deleted",
+          errorPrefix: "Delete failed: ",
+          refresh: renderKeysTab,
+        });
+      }
+    },
+  });
+}
+
 async function renderKeysTab() {
   const panel = document.getElementById("tab-keys");
+  if (!panel) return;
+  if (!canAccessTab(me, "keys")) {
+    panel.innerHTML = '<section class="card"><p class="empty-state">Missing <code>can_manage_keys</code> permission.</p></section>';
+    delete panel.dataset.permKey;
+    return;
+  }
+  ensureKeysDelegation(panel);
   const keys = await client.get("/api/keys");
-  const canManage = me.is_master || me.can_manage_keys;
+  cachedKeys = keys;
+  const canManage = Boolean(me?.is_master || me?.can_manage_keys);
 
-  panel.innerHTML = `
+  ensurePanelShell(panel, String(canManage), () => `
     <section class="card">
       <div class="list-header">
         <h2>API Keys &amp; Permissions</h2>
@@ -1727,62 +2170,17 @@ async function renderKeysTab() {
               <th>Actions</th>
             </tr>
           </thead>
-          <tbody>
-            ${keys.length ? keys.map((k) => renderKeyRow(k, canManage)).join("") : `<tr><td colspan="6" class="empty-state">No keys visible.</td></tr>`}
-          </tbody>
+          <tbody id="keys-tbody"></tbody>
         </table>
       </div>
     </section>
-  `;
+  `);
 
-  if (canManage) {
-    const newBtn = document.getElementById("new-key-btn");
-    if (newBtn) newBtn.addEventListener("click", () => showKeyForm(null));
-
-    panel.querySelectorAll("[data-edit-key]").forEach((btn) => {
-      btn.addEventListener("click", () => {
-        const target = keys.find((k) => k.id === btn.dataset.editKey);
-        if (target) showKeyForm(target);
-      });
-    });
-
-    panel.querySelectorAll("[data-rotate-key]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!confirm("Rotate this API key? The previous key will stop working immediately.")) return;
-        try {
-          const res = await client.post(`/api/keys/${btn.dataset.rotateKey}/rotate`);
-          showIssuedSecretBanner("Key Rotated", res.raw_key || res.plaintext_key || res.api_key, null);
-          await renderKeysTab();
-        } catch (err) {
-          toast("Rotate failed: " + err.message, "error");
-        }
-      });
-    });
-
-    panel.querySelectorAll("[data-rotate-secret]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!confirm("Rotate this key's HMAC signing secret?")) return;
-        try {
-          const res = await client.post(`/api/keys/${btn.dataset.rotateSecret}/rotate-secret`);
-          showIssuedSecretBanner("Rotated Signing Secret", null, res.signing_secret);
-        } catch (err) {
-          toast("Rotate secret failed: " + err.message, "error");
-        }
-      });
-    });
-
-    panel.querySelectorAll("[data-delete-key]").forEach((btn) => {
-      btn.addEventListener("click", async () => {
-        if (!confirm("Revoke and delete this API key?")) return;
-        try {
-          await client.del(`/api/keys/${btn.dataset.deleteKey}`);
-          toast("API key deleted", "success");
-          await renderKeysTab();
-        } catch (err) {
-          toast("Delete failed: " + err.message, "error");
-        }
-      });
-    });
+  const tbody = document.getElementById("keys-tbody");
+  if (tbody) {
+    tbody.innerHTML = keys.length
+      ? keys.map((k) => renderKeyRow(k, canManage)).join("")
+      : `<tr><td colspan="6" class="empty-state">No keys visible.</td></tr>`;
   }
 }
 
@@ -1826,66 +2224,51 @@ let currentEditingKey = null;
 
 function showIssuedSecretBanner(title, apiKey, signingSecret) {
   const modal = document.getElementById("secret-reveal-modal");
-  const titleEl = document.getElementById("secret-reveal-title");
   const keyRow = document.getElementById("secret-reveal-key-row");
   const keyVal = document.getElementById("secret-reveal-key-val");
   const secretRow = document.getElementById("secret-reveal-secret-row");
   const secretVal = document.getElementById("secret-reveal-secret-val");
 
-  if (titleEl) titleEl.textContent = title;
   if (keyRow && keyVal) {
-    if (apiKey) {
-      keyRow.classList.remove("hidden");
-      keyVal.textContent = apiKey;
-    } else {
-      keyRow.classList.add("hidden");
-    }
+    keyRow.classList.toggle("hidden", !apiKey);
+    if (apiKey) keyVal.textContent = apiKey;
   }
   if (secretRow && secretVal) {
-    if (signingSecret) {
-      secretRow.classList.remove("hidden");
-      secretVal.textContent = signingSecret;
-    } else {
-      secretRow.classList.add("hidden");
-    }
+    secretRow.classList.toggle("hidden", !signingSecret);
+    if (signingSecret) secretVal.textContent = signingSecret;
   }
-  if (modal) modal.classList.remove("hidden");
+  if (modal) openEditorModal(modal, title, null, "secret-reveal-done");
 }
 
 function showKeyForm(existing) {
   currentEditingKey = existing || null;
   const isMasterTarget = Boolean(existing?.is_master);
   const modal = document.getElementById("create-key-modal");
-  const modalTitle = document.getElementById("create-key-modal-title");
   const nameInput = document.getElementById("kf-name");
-  const boundIpsInput = document.getElementById("kf-bound-ips");
   const submitBtn = document.getElementById("kf-submit-btn");
   const scopesGrid = document.getElementById("kf-scopes-grid");
   const scopesNote = document.getElementById("kf-scopes-note");
 
-  if (modalTitle) modalTitle.textContent = existing ? `Edit Key: ${existing.name}` : "Create API Key";
   if (submitBtn) submitBtn.textContent = existing ? "Save Changes" : "Create Key";
   if (nameInput) {
     nameInput.value = existing?.name || "";
     nameInput.disabled = isMasterTarget;
   }
-  if (boundIpsInput) {
-    boundIpsInput.value = existing?.bound_ips || "";
-  }
+  setVal("kf-bound-ips", existing?.bound_ips || "");
 
-  if (me.is_master && !isMasterTarget) {
+  if (me?.is_master && !isMasterTarget) {
     if (scopesGrid) {
       scopesGrid.classList.remove("hidden");
-      const kfManageKeys = document.getElementById("kf-manage-keys");
-      const kfManageSettings = document.getElementById("kf-manage-settings");
-      const kfManageSpecial = document.getElementById("kf-manage-special");
-      const kfManageBlocklists = document.getElementById("kf-manage-blocklists");
-      const kfDeploy = document.getElementById("kf-deploy");
-      if (kfManageKeys) kfManageKeys.checked = Boolean(existing?.can_manage_keys);
-      if (kfManageSettings) kfManageSettings.checked = Boolean(existing?.can_manage_settings);
-      if (kfManageSpecial) kfManageSpecial.checked = Boolean(existing?.can_manage_special_rules);
-      if (kfManageBlocklists) kfManageBlocklists.checked = Boolean(existing?.can_manage_blocklists);
-      if (kfDeploy) kfDeploy.checked = Boolean(existing?.can_deploy_and_reload);
+      [
+        ["kf-manage-keys", "can_manage_keys"],
+        ["kf-manage-settings", "can_manage_settings"],
+        ["kf-manage-special", "can_manage_special_rules"],
+        ["kf-manage-blocklists", "can_manage_blocklists"],
+        ["kf-deploy", "can_deploy_and_reload"],
+      ].forEach(([id, field]) => {
+        const cb = document.getElementById(id);
+        if (cb) cb.checked = Boolean(existing?.[field]);
+      });
     }
     if (scopesNote) scopesNote.classList.add("hidden");
   } else {
@@ -1898,7 +2281,7 @@ function showKeyForm(existing) {
     }
   }
 
-  if (modal) modal.classList.remove("hidden");
+  if (modal) openEditorModal(modal, existing ? `Edit Key: ${existing.name}` : "Create API Key", null, "kf-cancel");
 }
 
 /* ---------------------------------------------------------------------- *
@@ -1908,13 +2291,13 @@ function showKeyForm(existing) {
 async function renderSystemSettingsTab() {
   const panel = document.getElementById("tab-system-settings");
   if (!panel) return;
-  if (!me.is_master) {
-    panel.innerHTML = '<section class="card"><p class="empty-state">System settings are visible to the Master key only.</p></section>';
+  const grid = document.getElementById("system-settings-grid");
+  if (!grid) return;
+  if (!me?.is_master) {
+    grid.innerHTML = '<div class="empty-state">System settings are visible to the Master key only.</div>';
     return;
   }
   const s = await client.get("/api/system/settings");
-  const grid = document.getElementById("system-settings-grid");
-  if (!grid) return;
   const item = (label, value) => `
     <div class="kv-item">
       <span class="kv-key">${escapeHtml(label)}</span>
@@ -2020,13 +2403,19 @@ function setupAuditControls() {
 async function renderAuditLogsTab() {
   const panel = document.getElementById("tab-audit-logs");
   if (!panel) return;
-  if (!me.is_master) {
-    panel.innerHTML = '<section class="card"><p class="empty-state">Audit logs are visible to the Master key only.</p></section>';
+  const tbody = document.getElementById("audit-logs-table-body");
+  if (!me?.is_master) {
+    if (tbody) {
+      tbody.innerHTML = '<tr><td colspan="6" class="empty-state">Audit logs are visible to the Master key only.</td></tr>';
+    }
+    const prevBtn = document.getElementById("audit-btn-prev");
+    const nextBtn = document.getElementById("audit-btn-next");
+    if (prevBtn) prevBtn.disabled = true;
+    if (nextBtn) nextBtn.disabled = true;
     return;
   }
   setupAuditControls();
 
-  const tbody = document.getElementById("audit-logs-table-body");
   if (tbody) {
     tbody.innerHTML = '<tr><td colspan="6" class="text-center text-muted">Loading data...</td></tr>';
   }
@@ -2116,6 +2505,8 @@ function auditRow(a) {
   try {
     await attemptSignIn(saved.apiKey, saved.signingSecret);
   } catch {
+    client = null;
+    me = null;
     clearSessionCredentials();
   }
 })();

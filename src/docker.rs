@@ -217,6 +217,9 @@ async fn fetch_via_unix_socket(
     parse_docker_payloads(&c_bytes, &n_bytes)
 }
 
+const MAX_DOCKER_SOCKET_BYTES: usize = 16 * 1024 * 1024;
+const MAX_DOCKER_SOCKET_BYTES_U64: u64 = 16 * 1024 * 1024;
+
 async fn unix_http_get(socket_path: &Path, path: &str) -> Result<Vec<u8>, String> {
     let mut stream = tokio::time::timeout(Duration::from_secs(4), UnixStream::connect(socket_path))
         .await
@@ -224,20 +227,44 @@ async fn unix_http_get(socket_path: &Path, path: &str) -> Result<Vec<u8>, String
         .map_err(|e| format!("Cannot connect to {}: {e}", socket_path.display()))?;
 
     let request = format!("GET {path} HTTP/1.0\r\nHost: localhost\r\nConnection: close\r\n\r\n");
-    stream
-        .write_all(request.as_bytes())
-        .await
-        .map_err(|e| format!("Socket write error: {e}"))?;
+    let raw = tokio::time::timeout(Duration::from_secs(5), async {
+        stream
+            .write_all(request.as_bytes())
+            .await
+            .map_err(|e| format!("Socket write error: {e}"))?;
 
-    let mut raw = Vec::new();
-    stream
-        .read_to_end(&mut raw)
-        .await
-        .map_err(|e| format!("Socket read error: {e}"))?;
+        let mut buf = Vec::new();
+        let mut limited = stream.take(MAX_DOCKER_SOCKET_BYTES_U64 + 1);
+        limited
+            .read_to_end(&mut buf)
+            .await
+            .map_err(|e| format!("Socket read error: {e}"))?;
+        Ok::<Vec<u8>, String>(buf)
+    })
+    .await
+    .map_err(|_| format!("Timed out reading from {}", socket_path.display()))??;
+
+    if raw.len() > MAX_DOCKER_SOCKET_BYTES {
+        return Err(format!(
+            "Docker socket response exceeded {MAX_DOCKER_SOCKET_BYTES} byte limit"
+        ));
+    }
 
     let Some(header_end) = raw.windows(4).position(|w| w == b"\r\n\r\n") else {
         return Err("Malformed HTTP response from Docker socket".to_owned());
     };
+    let status_line = std::str::from_utf8(&raw[..header_end])
+        .ok()
+        .and_then(|hdrs| hdrs.lines().next())
+        .unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "Malformed HTTP status line from Docker socket".to_owned())?;
+    if !(200..300).contains(&status_code) {
+        return Err(format!("Docker socket HTTP returned {status_code}"));
+    }
     Ok(raw[header_end + 4..].to_vec())
 }
 
