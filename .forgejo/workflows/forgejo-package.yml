@@ -79,7 +79,7 @@ jobs:
   build-and-publish:
     name: Build & Publish Container Image
     needs: audit-and-test
-    if: github.event_name != 'pull_request'
+    if: github.event_name != 'pull_request' && (github.ref == 'refs/heads/master' || startsWith(github.ref, 'refs/tags/v'))
     runs-on: build-image
     permissions:
       contents: read
@@ -96,6 +96,7 @@ jobs:
         env:
           RAW_REGISTRY: ${{ vars.REGISTRY_HOST || github.server_url }}
           RAW_REPOSITORY: ${{ github.repository }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
           set -euo pipefail
           case "$RAW_REGISTRY" in
@@ -106,9 +107,14 @@ jobs:
           esac
           host="${RAW_REGISTRY#https://}"
           host="${host%/}"
+          host="${host%%/*}"
           host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+          server_host="${SERVER_URL#https://}"
+          server_host="${server_host#http://}"
+          server_host="${server_host%%/*}"
+          server_host="$(printf '%s' "$server_host" | tr '[:upper:]' '[:lower:]')"
           repo_lc="$(printf '%s' "$RAW_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
-          if [[ ! "$host" =~ ^[a-z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+          if [[ ! "$host" =~ ^[a-z0-9]([a-z0-9.-]*[a-z0-9])?(:[0-9]{1,5})?$ ]]; then
             echo "Invalid registry host format." >&2
             exit 1
           fi
@@ -116,13 +122,25 @@ jobs:
             echo "Invalid repository format." >&2
             exit 1
           fi
+          is_same_host="false"
+          if [[ "$SERVER_URL" == https://* && "$host" == "$server_host" ]]; then
+            is_same_host="true"
+          fi
           {
             echo "host=${host}"
             echo "image=${host}/${repo_lc}"
+            echo "is_same_host=${is_same_host}"
           } >> "$GITHUB_OUTPUT"
 
-      - name: Set up Docker Buildx
-        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+      - name: Require REGISTRY_TOKEN for external registry
+        if: steps.reg.outputs.is_same_host != 'true'
+        env:
+          REGISTRY_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+        run: |
+          if [ -z "${REGISTRY_TOKEN}" ]; then
+            echo "ERROR: secrets.REGISTRY_TOKEN must be configured for external REGISTRY_HOST." >&2
+            exit 1
+          fi
 
       - name: Extract Docker metadata
         id: meta
@@ -130,17 +148,49 @@ jobs:
         with:
           images: ${{ steps.reg.outputs.image }}
 
-      - name: Log into container registry
-        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
-        with:
-          registry: ${{ steps.reg.outputs.host }}
-          username: ${{ vars.REGISTRY_USER || github.actor }}
-          password: ${{ secrets.REGISTRY_TOKEN || github.token }}
-
       - name: Build and push image
-        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
-        with:
-          context: .
-          push: true
-          tags: ${{ steps.meta.outputs.tags }}
-          labels: ${{ steps.meta.outputs.labels }}
+        shell: bash
+        env:
+          REGISTRY: ${{ steps.reg.outputs.host }}
+          IS_SAME_HOST: ${{ steps.reg.outputs.is_same_host }}
+          REGISTRY_USER: ${{ vars.REGISTRY_USER || github.actor }}
+          EXTERNAL_TOKEN: ${{ secrets.REGISTRY_TOKEN }}
+          LOCAL_TOKEN: ${{ secrets.REGISTRY_TOKEN || secrets.GITHUB_TOKEN }}
+          META_TAGS: ${{ steps.meta.outputs.tags }}
+          META_LABELS: ${{ steps.meta.outputs.labels }}
+        run: |
+          set -euo pipefail
+          if [ "${IS_SAME_HOST}" = "true" ]; then
+            TOKEN="${LOCAL_TOKEN}"
+          else
+            TOKEN="${EXTERNAL_TOKEN}"
+          fi
+          unset EXTERNAL_TOKEN LOCAL_TOKEN
+          : "${TOKEN:?Missing registry token}"
+          PM=(podman-remote --url=unix:///var/run/docker.sock)
+          umask 077
+          AUTHFILE="$(mktemp /tmp/podman-auth.XXXXXX.json)"
+          chmod 600 "${AUTHFILE}"
+          printf '{}' > "${AUTHFILE}"
+          export REGISTRY_AUTH_FILE="${AUTHFILE}"
+          trap '"${PM[@]}" logout --authfile "${AUTHFILE}" "${REGISTRY}" >/dev/null 2>&1 || true; rm -f -- "${AUTHFILE}"' EXIT INT TERM
+          printf '%s' "${TOKEN}" | "${PM[@]}" login --authfile "${AUTHFILE}" "${REGISTRY}" -u="${REGISTRY_USER}" --password-stdin
+          unset TOKEN
+          TAG_ARGS=()
+          TAGS=()
+          while IFS= read -r tag; do
+            [ -n "${tag}" ] || continue
+            TAG_ARGS+=(-t "${tag}")
+            TAGS+=("${tag}")
+          done <<< "${META_TAGS}"
+          [ "${#TAGS[@]}" -gt 0 ] || { echo "ERROR: No container tags produced." >&2; exit 1; }
+          LABEL_ARGS=()
+          while IFS= read -r label; do
+            [ -n "${label}" ] || continue
+            LABEL_ARGS+=(--label "${label}")
+          done <<< "${META_LABELS}"
+          "${PM[@]}" build --authfile "${AUTHFILE}" --pull --platform linux/amd64 -f Dockerfile \
+            "${LABEL_ARGS[@]}" "${TAG_ARGS[@]}" .
+          for tag in "${TAGS[@]}"; do
+            "${PM[@]}" push --authfile "${AUTHFILE}" "${tag}"
+          done
