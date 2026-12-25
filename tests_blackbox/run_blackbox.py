@@ -202,7 +202,7 @@ class CanonicalClient:
     ) -> dict[str, str]:
         if timestamp is None:
             key = (self.base_url, self.api_key)
-            floor_ts = int(time.time()) - 200
+            floor_ts = int(time.time()) + 5
             with CanonicalClient._cursor_lock:
                 prev = CanonicalClient._shared_ts_cursors.get(key, floor_ts)
                 next_ts = max(prev + 1, floor_ts)
