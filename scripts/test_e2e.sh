@@ -269,23 +269,37 @@ log "cargo audit passed cleanly."
 
 # ── Build ────────────────────────────────────────────────────────────────────
 log_section "Build"
-log "Running cargo build in $PROJECT_ROOT ..."
-if ! (cd "$PROJECT_ROOT" && cargo build --quiet 2>"$WORK_DIR/build.log"); then
-    err "Build failed:"
-    cat "$WORK_DIR/build.log" >&2
-    exit 1
+if [[ -n "${APP_BINARY:-}" ]]; then
+    if [[ ! -x "$APP_BINARY" ]]; then
+        err "APP_BINARY is set ('$APP_BINARY') but not executable."
+        exit 1
+    fi
+    SERVER_BIN="$APP_BINARY"
+    log "Reusing prebuilt binary: $SERVER_BIN"
+else
+    log "Running cargo build in $PROJECT_ROOT ..."
+    if ! (cd "$PROJECT_ROOT" && cargo build --quiet 2>"$WORK_DIR/build.log"); then
+        err "Build failed:"
+        cat "$WORK_DIR/build.log" >&2
+        exit 1
+    fi
+    SERVER_BIN="$PROJECT_ROOT/target/debug/simply_fw_rules_manager"
+    log "Build succeeded."
 fi
-log "Build succeeded."
 
 # ── Cargo Tests ──────────────────────────────────────────────────────────────
 log_section "Cargo Tests"
-log "Running cargo test in $PROJECT_ROOT ..."
-if ! (cd "$PROJECT_ROOT" && cargo test --workspace --quiet 2>"$WORK_DIR/cargo_test.log"); then
-    err "cargo test failed:"
-    cat "$WORK_DIR/cargo_test.log" >&2
-    exit 1
+if [[ -n "${APP_BINARY:-}" ]]; then
+    warn "Skipping cargo test because APP_BINARY is set ('$APP_BINARY'); ensure Layer 1 tests already passed for this exact SHA."
+else
+    log "Running cargo test in $PROJECT_ROOT ..."
+    if ! (cd "$PROJECT_ROOT" && cargo test --workspace --quiet 2>"$WORK_DIR/cargo_test.log"); then
+        err "cargo test failed:"
+        cat "$WORK_DIR/cargo_test.log" >&2
+        exit 1
+    fi
+    log "cargo test passed cleanly."
 fi
-log "cargo test passed cleanly."
 
 # ── 1. Live Instance Boot, Health, Readiness Opacity & Master Auth ───────────
 log_section "1. Live Server Boot, Readiness Opacity & Master Auth"
@@ -297,7 +311,7 @@ DATABASE_URL="sqlite://$DB_PATH?mode=rwc" RUST_LOG=info \
     FW_ENCRYPTION_KEY="$E2E_ENCRYPTION_KEY" \
     FW_OUTPUT_DIR="$GEN_OUT_DIR" \
     PORT="$SERVER_PORT" BIND_HOST="$BIND_HOST" \
-    "$PROJECT_ROOT/target/debug/simply_fw_rules_manager" >"$SERVER_LOG" 2>&1 &
+    "$SERVER_BIN" >"$SERVER_LOG" 2>&1 &
 SERVER_PID=$!
 
 READY=0
