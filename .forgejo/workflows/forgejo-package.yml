@@ -1,0 +1,142 @@
+name: Forgejo Package
+
+on:
+  push:
+    branches: [ "master" ]
+    tags: [ 'v*.*.*' ]
+  pull_request:
+    branches: [ "master" ]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  audit-and-test:
+    name: Format, Clippy, Audit & Test
+    runs-on: e2e
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Verify preinstalled Rust and cargo-audit
+        run: |
+          rustc --version
+          cargo clippy --version
+          cargo audit --version
+
+      - name: Check formatting
+        run: cargo fmt --all -- --check
+
+      - name: Run Clippy
+        run: cargo clippy --all-targets -- -D warnings
+
+      - name: Run cargo-audit
+        run: |
+          set -euo pipefail
+          if tree_out="$(cargo tree -i chrono 2>&1)"; then
+            echo "Forbidden dependency 'chrono' detected in dependency tree (use 'time' 0.3)." >&2
+            exit 1
+          elif [[ "$tree_out" != *"did not match any packages"* ]]; then
+            echo "Unexpected 'cargo tree -i chrono' failure: $tree_out" >&2
+            exit 1
+          fi
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
+          cargo audit --deny warnings
+
+      - name: Run workspace tests
+        run: |
+          set -euo pipefail
+          test_log="$(mktemp)"
+          trap 'rm -f -- "$test_log"' EXIT
+          cargo test --workspace | tee "$test_log"
+          if ! awk '
+            /^test result:/ {
+              summaries++
+              if ($0 !~ /; 0 failed; 0 ignored;/) failed = 1
+            }
+            END { exit (failed || !summaries) }
+          ' "$test_log"; then
+            echo "Workspace tests must report zero failed and zero ignored tests." >&2
+            exit 1
+          fi
+
+      - name: Verify scripts, black-box syntax, and traceability
+        run: |
+          set -euo pipefail
+          bash -n scripts/test_e2e.sh
+          bash -n scripts/verify_req_traceability.sh
+          PYTHONDONTWRITEBYTECODE=1 python3 -B -m py_compile tests_blackbox/*.py
+          ./scripts/verify_req_traceability.sh
+
+  build-and-publish:
+    name: Build & Publish Container Image
+    needs: audit-and-test
+    if: github.event_name != 'pull_request'
+    runs-on: build-image
+    permissions:
+      contents: read
+      packages: write
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Resolve registry coordinates
+        id: reg
+        env:
+          RAW_REGISTRY: ${{ vars.REGISTRY_HOST || github.server_url }}
+          RAW_REPOSITORY: ${{ github.repository }}
+        run: |
+          set -euo pipefail
+          case "$RAW_REGISTRY" in
+            http://*)
+              echo "Refusing insecure http:// registry URL." >&2
+              exit 1
+              ;;
+          esac
+          host="${RAW_REGISTRY#https://}"
+          host="${host%/}"
+          host="$(printf '%s' "$host" | tr '[:upper:]' '[:lower:]')"
+          repo_lc="$(printf '%s' "$RAW_REPOSITORY" | tr '[:upper:]' '[:lower:]')"
+          if [[ ! "$host" =~ ^[a-z0-9.-]+(:[0-9]{1,5})?$ ]]; then
+            echo "Invalid registry host format." >&2
+            exit 1
+          fi
+          if [[ ! "$repo_lc" =~ ^[a-z0-9._-]+(/[a-z0-9._-]+)+$ ]]; then
+            echo "Invalid repository format." >&2
+            exit 1
+          fi
+          {
+            echo "host=${host}"
+            echo "image=${host}/${repo_lc}"
+          } >> "$GITHUB_OUTPUT"
+
+      - name: Set up Docker Buildx
+        uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
+
+      - name: Extract Docker metadata
+        id: meta
+        uses: docker/metadata-action@c299e40c65443455700f0fdfc63efafe5b349051 # v5.10.0
+        with:
+          images: ${{ steps.reg.outputs.image }}
+
+      - name: Log into container registry
+        uses: docker/login-action@c94ce9fb468520275223c153574b00df6fe4bcc9 # v3.7.0
+        with:
+          registry: ${{ steps.reg.outputs.host }}
+          username: ${{ vars.REGISTRY_USER || github.actor }}
+          password: ${{ secrets.REGISTRY_TOKEN || github.token }}
+
+      - name: Build and push image
+        uses: docker/build-push-action@ca052bb54ab0790a636c9b5f226502c73d547a25 # v5.4.0
+        with:
+          context: .
+          push: true
+          tags: ${{ steps.meta.outputs.tags }}
+          labels: ${{ steps.meta.outputs.labels }}

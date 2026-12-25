@@ -142,6 +142,21 @@ use crate::input_validation::{
     validate_docker_endpoint_with,
 };
 
+/// Returns the default Docker endpoint from `DOCKER_ENDPOINT` (trimmed, if non-empty),
+/// falling back to `"unix:///var/run/docker.sock"`.
+#[must_use]
+pub fn default_docker_endpoint() -> String {
+    resolve_default_docker_endpoint(std::env::var("DOCKER_ENDPOINT").ok().as_deref())
+}
+
+fn resolve_default_docker_endpoint(env_val: Option<&str>) -> String {
+    env_val
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or("unix:///var/run/docker.sock")
+        .to_owned()
+}
+
 /// Queries the configured Docker endpoint (`unix://...` or `http://...` / `tcp://...`)
 /// for all containers (`?all=1`) and networks, applying default env-based trust rules.
 pub async fn discover_docker(http: &Client, endpoint: &str) -> DockerDiscoverySnapshot {
@@ -398,6 +413,22 @@ mod tests {
     use super::*;
     use wiremock::matchers::{method, path};
     use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[test]
+    fn resolve_default_docker_endpoint_prefers_non_empty_env() {
+        assert_eq!(
+            resolve_default_docker_endpoint(None),
+            "unix:///var/run/docker.sock"
+        );
+        assert_eq!(
+            resolve_default_docker_endpoint(Some("   ")),
+            "unix:///var/run/docker.sock"
+        );
+        assert_eq!(
+            resolve_default_docker_endpoint(Some("  tcp://dockersocprox:2375  ")),
+            "tcp://dockersocprox:2375"
+        );
+    }
 
     #[tokio::test]
     async fn fetch_via_http_rejects_oversized_and_error_responses() {

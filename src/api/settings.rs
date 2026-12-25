@@ -64,11 +64,10 @@ async fn discover_docker_from_settings(
     state: &AppState,
 ) -> Result<DockerDiscoverySnapshot, AppError> {
     let settings = fw_settings::Entity::find_by_id(1).one(&state.db).await?;
+    let default_ep = crate::docker::default_docker_endpoint();
     let endpoint = settings
         .as_ref()
-        .map_or("unix:///var/run/docker.sock", |s| {
-            s.docker_endpoint.as_str()
-        });
+        .map_or(default_ep.as_str(), |s| s.docker_endpoint.as_str());
     Ok(discover_docker_with(&state.http, endpoint, state.allow_private_docker).await)
 }
 

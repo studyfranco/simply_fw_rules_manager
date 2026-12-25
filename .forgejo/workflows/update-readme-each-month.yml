@@ -3,13 +3,18 @@ on:
     - cron: '0 1 15 * *'
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   update-last-update:
     runs-on: common
 
     steps:
       - name: Checkout
-        uses: actions/checkout@main
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Set up git identity
         run: |
@@ -20,13 +25,35 @@ jobs:
         run: |
           TODAY=$(date -u +'%Y-%m-%d')
           awk -v today="$TODAY" '
-            /^## Last Update/ { print; getline; print today; next }
+            /^## Last Update/ {
+              print
+              if ((getline next_line) > 0) {
+                if (next_line ~ /^[0-9]{4}-[0-9]{2}-[0-9]{2}$/) {
+                  print today
+                } else {
+                  print next_line
+                }
+              }
+              next
+            }
             { print }
           ' README.md > README.tmp && mv README.tmp README.md
 
       - name: Commit changes if needed
+        env:
+          GIT_TOKEN: ${{ github.token }}
+          SERVER_URL: ${{ github.server_url }}
         run: |
+          set -euo pipefail
           TODAY=$(date -u +'%Y-%m-%d')
           git add README.md
+          if git diff --cached --quiet; then
+            echo "No changes to commit."
+            exit 0
+          fi
           git commit -m "chore: monthly Last Update set to $TODAY"
-          git push
+          auth="$(printf 'x-access-token:%s' "$GIT_TOKEN" | base64 | tr -d '\n')"
+          GIT_CONFIG_COUNT=1 \
+            GIT_CONFIG_KEY_0="http.${SERVER_URL%/}/.extraheader" \
+            GIT_CONFIG_VALUE_0="AUTHORIZATION: basic ${auth}" \
+            git push

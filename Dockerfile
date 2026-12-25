@@ -44,7 +44,6 @@ EXPOSE 3000
 # Default environment configuration
 ENV DATABASE_URL=sqlite://data/simply_fw_rules_manager.db?mode=rwc
 ENV RUST_LOG=info
-ENV ALLOW_PRIVATE_WEBHOOKS=false
 
 # Readiness, not liveness.
 #

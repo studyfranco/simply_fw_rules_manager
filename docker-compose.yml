@@ -1,18 +1,66 @@
-version: '3.8'
-
 services:
+  dockersocprox:
+    image: wollomatic/socket-proxy:1
+    container_name: dockersocprox
+    hostname: dockersocprox
+    # Set DOCKER_GID to the host docker socket group GID (stat -c '%g' /var/run/docker.sock).
+    user: "65534:${DOCKER_GID:-996}"
+    read_only: true
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 64M
+    cpu_shares: 1536
+    restart: "unless-stopped"
+    tmpfs:
+      - /run:noexec,nosuid,nodev,mode=1777
+      - /tmp:noexec,nosuid,nodev,mode=1777
+      - /var/tmp:noexec,nosuid,nodev,mode=1777
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+      - /etc/localtime:/etc/localtime:ro
+    command:
+      - -allowfrom=simply-fw-rules-manager
+      - -listenip=0.0.0.0
+      - '-allowGET=^(/v1\.[0-9]{1,2})?/(containers/json|networks)$'
+      - -allowHEAD=/_ping
+      - -shutdowngracetime=5
+      - -watchdoginterval=600
+      - -stoponwatchdog
+    networks:
+      - isolate
+
   simply-fw-rules-manager:
     build: .
     container_name: simply_fw_rules_manager
+    hostname: simply-fw-rules-manager
+    depends_on:
+      - dockersocprox
+    # Override APP_UID/APP_GID to a non-root UID matching ./data and /etc/firewall/firewall.* ownership.
+    user: "${APP_UID:-0}:${APP_GID:-0}"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    mem_limit: 256M
+    pids_limit: 128
+    tmpfs:
+      - /tmp:noexec,nosuid,nodev,mode=1777
     ports:
-      - "3004:3000"
+      - "127.0.0.1:3004:3000"
     environment:
       - DATABASE_URL=sqlite://data/simply_fw_rules_manager.db?mode=rwc
       - RUST_LOG=info
+      - DOCKER_ENDPOINT=tcp://dockersocprox:2375
+      # Production: prefer FW_ENCRYPTION_KEY_FILE=/run/secrets/fw_encryption_key via Docker secrets.
+      - FW_ENCRYPTION_KEY=${FW_ENCRYPTION_KEY:-}
     volumes:
       - ./data:/app/data
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-      - /etc/firewall:/etc/firewall:rw
+      - /etc/firewall/firewall.settings:/etc/firewall/firewall.settings:rw
+      - /etc/firewall/firewall.rules.special:/etc/firewall/firewall.rules.special:rw
+      - /etc/firewall/firewall.get.list:/etc/firewall/firewall.get.list:rw
+      - /etc/firewall/firewall.tools:/etc/firewall/firewall.tools:ro
     restart: unless-stopped
     healthcheck:
       test: ["CMD", "curl", "-fsS", "http://127.0.0.1:3000/ready"]
@@ -20,3 +68,9 @@ services:
       timeout: 5s
       start_period: 30s
       retries: 3
+    networks:
+      - isolate
+
+networks:
+  isolate:
+    driver: bridge

@@ -2,7 +2,7 @@
 #
 # End-to-end test suite for simply_fw_rules_manager.
 #
-# Runs dependency updates, security audits via cargo audit, builds the daemon, runs workspace
+# Generates a lockfile if absent, runs security audits via cargo audit, builds the daemon, runs workspace
 # unit & integration tests, then boots a live instance against an isolated temporary SQLite database
 # on an ephemeral port to verify:
 #   1. Health, readiness opacity, and CANONICAL_V1 HMAC-SHA256 Master authentication.
@@ -251,13 +251,13 @@ check_not_contains() {
 # ── Dependencies & Security Audit ────────────────────────────────────────────
 log_section "Dependencies & Security Audit"
 
-log "Running cargo update in $PROJECT_ROOT ..."
-if ! (cd "$PROJECT_ROOT" && cargo update >"$WORK_DIR/cargo_update.log" 2>&1); then
-    err "cargo update failed:"
-    cat "$WORK_DIR/cargo_update.log" >&2
+log "Ensuring Cargo.lock exists in $PROJECT_ROOT ..."
+if ! (cd "$PROJECT_ROOT" && { [ -f Cargo.lock ] || cargo generate-lockfile --quiet; } >"$WORK_DIR/cargo_lockfile.log" 2>&1); then
+    err "cargo generate-lockfile failed:"
+    cat "$WORK_DIR/cargo_lockfile.log" >&2
     exit 1
 fi
-log "cargo update succeeded."
+log "Cargo.lock ready."
 
 log "Running cargo audit in $PROJECT_ROOT ..."
 if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings >"$WORK_DIR/cargo_audit.log" 2>&1); then

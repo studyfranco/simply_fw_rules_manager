@@ -80,11 +80,7 @@ async fn upsert_imported_settings(
         .map(|s| s.trim().to_owned())
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "scripts_etc/firewall.tools".to_owned());
-    let docker_endpoint = std::env::var("DOCKER_ENDPOINT")
-        .ok()
-        .map(|s| s.trim().to_owned())
-        .filter(|s| !s.is_empty())
-        .unwrap_or_else(|| "unix:///var/run/docker.sock".to_owned());
+    let docker_endpoint = crate::docker::default_docker_endpoint();
 
     let cipher =
         crate::crypto::SecretCipher::from_env().unwrap_or(crate::crypto::SecretCipher::Plaintext);
