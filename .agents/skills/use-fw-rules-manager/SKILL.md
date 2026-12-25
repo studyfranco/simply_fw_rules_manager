@@ -9,7 +9,7 @@ description: Operate and configure simply_fw_rules_manager via its CANONICAL_V1 
 
 ## Network & Isolation Boundaries
 
-- **Strictly `isolate`-only:** `simply_fw_rules_manager` attaches only to the internal `isolate` Docker bridge (`10.123.0.0/16` by default in `ansible/inventory/group_vars/all.yml`) and must not attach to `ext`.
+- **Strictly `isolate`-only:** `simply_fw_rules_manager` attaches only to the internal `isolate` Docker bridge (e.g., `198.51.100.0/24`, configured in `ansible/inventory/group_vars/all.yml`) and must not attach to `ext`.
 - **Reverse-proxy access:** Expose the dashboard/API to operators through a host-loopback listener (`localDockerTCP`, e.g., host-loopback port `3004` forwarding to `simply_fw_rules_manager:3000`) rather than adding `ext`.
 - **Ecosystem separation:** Threat-feed ingestion belongs to `simply_ip_sync` (`isolate` + `ext`), IP reputation storage to `simply_ip_vault`, plaintext feed serving to `simply_ip_exporter` (`isolate`-only), and privileged host execution to `simply_hook_executor`.
 
