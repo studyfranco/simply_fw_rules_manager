@@ -1,0 +1,61 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 920 440" width="920" height="440" role="img" aria-labelledby="arch-title arch-desc">
+  <title id="arch-title">simply_fw_rules_manager Architecture Overview</title>
+  <desc id="arch-desc">Inside the internal Docker isolate network, a read-only socket proxy feeds container and network discovery into simply_fw_rules_manager, which updates /etc/firewall/firewall.* files in place for the host Linux firewall (iptables/ip6tables/ipset) and triggers signed CANONICAL_V1 HMAC reloads via simply_hook_executor.</desc>
+  <defs>
+    <marker id="arrow-accent" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#1cdc9a"/>
+    </marker>
+    <marker id="arrow-blue" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="7" markerHeight="7" orient="auto-start-reverse">
+      <path d="M 0 1 L 10 5 L 0 9 z" fill="#3daee9"/>
+    </marker>
+  </defs>
+
+  <!-- Background -->
+  <rect width="920" height="440" rx="10" fill="#232629"/>
+  <rect x="1" y="1" width="918" height="438" rx="9" fill="none" stroke="#4d5057" stroke-width="1"/>
+
+  <!-- Network plane label (isolate only contains socket proxy, fw_rules_manager, hook_executor) -->
+  <rect x="20" y="16" width="880" height="278" rx="8" fill="none" stroke="#4d5057" stroke-width="1" stroke-dasharray="6 4"/>
+  <text x="36" y="38" fill="#bdc3c7" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="600" letter-spacing="0.06em">DOCKER NETWORK: isolate (internal: true)</text>
+
+  <!-- Node 1: Docker Socket Proxy -->
+  <rect x="295" y="52" width="330" height="72" rx="8" fill="#31363b" stroke="#3daee9" stroke-width="1.5"/>
+  <text x="460" y="82" text-anchor="middle" fill="#eff0f1" font-family="system-ui, -apple-system, sans-serif" font-size="15" font-weight="700">Docker Socket / Proxy</text>
+  <text x="460" y="104" text-anchor="middle" fill="#bdc3c7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11.5">wollomatic/socket-proxy:1 (read-only)</text>
+
+  <!-- Arrow 1 -> 2 -->
+  <line x1="460" y1="124" x2="460" y2="163" stroke="#3daee9" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <rect x="474" y="133" width="224" height="22" rx="4" fill="#232629"/>
+  <text x="478" y="148" fill="#3daee9" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">GET /containers/json, /networks</text>
+
+  <!-- Node 2: simply_fw_rules_manager -->
+  <rect x="275" y="168" width="370" height="108" rx="8" fill="#383e45" stroke="#1cdc9a" stroke-width="2"/>
+  <text x="460" y="196" text-anchor="middle" fill="#1cdc9a" font-family="system-ui, -apple-system, sans-serif" font-size="16" font-weight="700">simply_fw_rules_manager</text>
+  <text x="460" y="216" text-anchor="middle" fill="#bdc3c7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">Axum · SeaORM 2 (SQLite / PostgreSQL / MySQL)</text>
+  <line x1="300" y1="227" x2="620" y2="227" stroke="#565b63" stroke-width="1"/>
+  <text x="460" y="246" text-anchor="middle" fill="#eff0f1" font-family="system-ui, -apple-system, sans-serif" font-size="12">Docker Discovery  ·  3-Stage Validator  ·  In-Place Generator</text>
+  <text x="460" y="263" text-anchor="middle" fill="#bdc3c7" font-family="system-ui, -apple-system, sans-serif" font-size="11">Rootless-compatible · Breeze Dark SPA · RBAC + Audit Log</text>
+
+  <!-- Host boundary label -->
+  <text x="460" y="332" text-anchor="middle" fill="#bdc3c7" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="600" letter-spacing="0.06em">HOST / CONTROL-PLANE TARGETS</text>
+
+  <!-- Arrow 2 -> 3 (left: Host Linux Firewall) -->
+  <path d="M 345 276 L 345 316 L 235 316 L 235 344" fill="none" stroke="#1cdc9a" stroke-width="2" marker-end="url(#arrow-accent)"/>
+  <text x="225" y="313" text-anchor="end" fill="#1cdc9a" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="600">In-place file updates</text>
+  <text x="225" y="329" text-anchor="end" fill="#bdc3c7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">/etc/firewall/firewall.*</text>
+
+  <!-- Arrow 2 -> 4 (right: simply_hook_executor) -->
+  <path d="M 575 276 L 575 316 L 685 316 L 685 344" fill="none" stroke="#3daee9" stroke-width="2" marker-end="url(#arrow-blue)"/>
+  <text x="695" y="313" text-anchor="start" fill="#3daee9" font-family="system-ui, -apple-system, sans-serif" font-size="11" font-weight="600">Signed CANONICAL_V1 HMAC</text>
+  <text x="695" y="329" text-anchor="start" fill="#bdc3c7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="10.5">firewall-reload · docker-update</text>
+
+  <!-- Node 3: Host Linux Firewall -->
+  <rect x="85" y="349" width="300" height="60" rx="8" fill="#31363b" stroke="#565b63" stroke-width="1.5"/>
+  <text x="235" y="376" text-anchor="middle" fill="#eff0f1" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700">Host Linux Firewall</text>
+  <text x="235" y="395" text-anchor="middle" fill="#bdc3c7" font-family="ui-monospace, SFMono-Regular, Menlo, monospace" font-size="11">iptables · ip6tables · ipset</text>
+
+  <!-- Node 4: simply_hook_executor -->
+  <rect x="535" y="349" width="300" height="60" rx="8" fill="#31363b" stroke="#565b63" stroke-width="1.5"/>
+  <text x="685" y="376" text-anchor="middle" fill="#eff0f1" font-family="system-ui, -apple-system, sans-serif" font-size="14" font-weight="700">simply_hook_executor</text>
+  <text x="685" y="395" text-anchor="middle" fill="#bdc3c7" font-family="system-ui, -apple-system, sans-serif" font-size="11.5">Executes atomic reload hooks</text>
+</svg>

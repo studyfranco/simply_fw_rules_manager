@@ -41,29 +41,7 @@ discovery, threat intelligence feeds from `simply_ip_exporter`, and atomic rule 
 
 ## Architecture overview
 
-```
-┌─────────────────────────────────────────────────────────────┐
-│                    Docker Socket / Proxy                    │
-│            (ghcr.io/wollomatic/socket-proxy:1)              │
-└──────────────────────────────┬──────────────────────────────┘
-                               │ GET /containers/json, /networks
-                               ▼
-                     ┌─────────────────────────┐
-                     │ simply_fw_rules_manager │
-                     │  - Docker Discovery     │
-                     │  - 3-Stage Validator    │
-                     │  - In-Place Generator   │
-                     └──────┬────────────┬─────┘
-                            │            │
-      In-place file updates │            │ Signed CANONICAL_V1 HMAC
-  (/etc/firewall/firewall.*)│            │ (firewall-reload, docker-update)
-                            ▼            ▼
-               ┌────────────────┐   ┌──────────────────────┐
-               │ Linux Firewall │   │ simply_hook_executor │
-               │  - iptables    │   │  (executes reload)   │
-               │  - ipset       │   └──────────────────────┘
-               └────────────────┘
-```
+![simply_fw_rules_manager architecture](docs/assets/architecture.svg)
 
 ---
 
@@ -313,7 +291,9 @@ python3 tests_blackbox/run_blackbox.py
 ---
 
 ## Last Update
-2026-12-15
+2026-12-25
+- Aligned `Dockerfile` runtime base image to `ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal` (rootless-compatible, no hardcoded `USER`, no `@sha256:` base-image digests, unlocked `Cargo.toml`-only build).
+- Replaced ASCII architecture diagram with offline Breeze Dark SVG asset (`docs/assets/architecture.svg`).
 - Migrated durable project documentation into indexed `docs/` (`docs/INDEX.md`, `docs/specs/`, `docs/contracts/`, `docs/architecture/`) keeping only `README.md` and `AGENT.MD` at root.
 - Added STDD v1.3.0 executable specifications (`docs/specs/FEATURES.md`), `docs/contracts/UI_CONTRACT.md`, strict black-box test suite (`tests_blackbox/`), `scripts/verify_req_traceability.sh`, and 4-stage CI workflow (`.github/workflows/ci.yml`).
 - Added `simply_dns_list` (`ext`-only, `127.0.0.1:3006 -> ext:3005`, file-based Master bootstrap extraction) and completed `simply_white_list` runtime environment parity in the `ansible/` ecosystem suite.

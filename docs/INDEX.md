@@ -27,5 +27,6 @@ Single entry point to durable repository documentation (policy: **strictly 2 roo
 - [`contracts/SCHEMA.MD`](contracts/SCHEMA.MD) — SeaORM 2.0 relational tables, constraints, and composite indexes.
 - [`contracts/UI_CONTRACT.md`](contracts/UI_CONTRACT.md) — Breeze Dark DOM contract, `.identity-pill`, modals, filters, and desktop/mobile viewport invariants.
 - [`architecture/FILE_MAP.MD`](architecture/FILE_MAP.MD) — Repository directory and module map.
+- [`assets/architecture.svg`](assets/architecture.svg) — Self-contained Breeze Dark SVG architecture diagram embedded in [`../README.md`](../README.md).
 - [`../ansible/README.md`](../ansible/README.md) — Ecosystem Debian/Docker/Systemd Ansible deployment reference.
 - [`../.agents/skills/use-fw-rules-manager/SKILL.md`](../.agents/skills/use-fw-rules-manager/SKILL.md) — In-repo operator skill and API cookbook.

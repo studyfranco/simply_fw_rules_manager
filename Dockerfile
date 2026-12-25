@@ -21,7 +21,7 @@ RUN set -x \
 RUN cargo build --release
 
 # Runtime stage
-FROM ghcr.io/studyfranco/docker-baseimages-debian:testing
+FROM ghcr.io/studyfranco/docker-baseimages-debian:testing-minimal
 
 RUN set -x \
     && apt update \
