@@ -86,17 +86,20 @@ where
 fn resolve_effective_hook_url<F>(
     persisted: Option<&crate::entities::fw_settings::Model>,
     lookup_secret_env: F,
-) -> Option<String>
+) -> Result<Option<String>, crate::config::SecretLoadError>
 where
-    F: Fn(&str) -> Option<String>,
+    F: Fn(&str) -> Result<Option<String>, crate::config::SecretLoadError>,
 {
-    persisted
+    let raw = match persisted
         .and_then(|s| s.hook_executor_url.as_deref())
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_owned)
-        .or_else(|| lookup_secret_env("HOOK_EXECUTOR_URL"))
-        .map(|raw| redact_url_credentials(&raw))
+    {
+        Some(val) => Some(val),
+        None => lookup_secret_env("HOOK_EXECUTOR_URL")?,
+    };
+    Ok(raw.map(|value| redact_url_credentials(&value)))
 }
 
 /// Redacts embedded username/password userinfo from a URL before API serialization.
@@ -143,7 +146,11 @@ pub async fn get_system_settings(
 
     let persisted = FwSettings::find_by_id(1).one(&state.db).await?;
     let output_dir = resolve_effective_output_dir(persisted.as_ref(), |k| std::env::var(k).ok());
-    let hook_executor_url = resolve_effective_hook_url(persisted.as_ref(), get_secret_or_env);
+    let hook_executor_url = resolve_effective_hook_url(persisted.as_ref(), get_secret_or_env)
+        .map_err(|err| {
+            tracing::error!("failed to load HOOK_EXECUTOR_URL: {err}");
+            AppError::Internal
+        })?;
 
     let zone_rules_count = FwZoneRule::find().count(&state.db).await?;
     let docker_rules_count = FwDockerInterRule::find().count(&state.db).await?;
@@ -245,8 +252,11 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_hook_url(Some(&blank_model), |_| {
-                Some("https://hookuser:s3cr3t@hook.example.test/hooks".to_owned())
-            }),
+                Ok(Some(
+                    "https://hookuser:s3cr3t@hook.example.test/hooks".to_owned(),
+                ))
+            })
+            .unwrap(),
             Some("https://***@hook.example.test/hooks".to_owned())
         );
 
@@ -262,8 +272,9 @@ mod tests {
         );
         assert_eq!(
             resolve_effective_hook_url(Some(&custom_model), |_| {
-                Some("https://env:other@hook.example.test/env".to_owned())
-            }),
+                Ok(Some("https://env:other@hook.example.test/env".to_owned()))
+            })
+            .unwrap(),
             Some("https://***@hook.example.test/api".to_owned())
         );
     }

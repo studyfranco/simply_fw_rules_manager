@@ -111,6 +111,23 @@ impl Default for MasterPin {
     }
 }
 
+fn resolve_master_credential(
+    initial_env: &str,
+    legacy_env: &str,
+) -> Result<(String, bool), sea_orm::DbErr> {
+    if let Some(val) = crate::config::get_secret_or_env(initial_env)
+        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
+    {
+        return Ok((validate_hex_64(initial_env, &val)?, false));
+    }
+    if let Some(val) = crate::config::get_secret_or_env(legacy_env)
+        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
+    {
+        return Ok((validate_hex_64(legacy_env, &val)?, false));
+    }
+    Ok((generate_signing_secret(), true))
+}
+
 /// Ensures a Master API key exists in `api_keys` (creating one from `INITIAL_MASTER_KEY` /
 /// `INITIAL_MASTER_SIGNING_SECRET` or generating fresh 64-hex credentials at first boot).
 ///
@@ -128,31 +145,12 @@ pub async fn ensure_master_key(
         return Ok(existing.id);
     }
 
-    let (raw_key, key_generated) = if let Some(val) =
-        crate::config::get_secret_or_env(crate::config::INITIAL_MASTER_KEY_ENV)
-    {
-        (
-            validate_hex_64(crate::config::INITIAL_MASTER_KEY_ENV, &val)?,
-            false,
-        )
-    } else if let Some(val) = crate::config::get_secret_or_env("MASTER_API_KEY") {
-        (validate_hex_64("MASTER_API_KEY", &val)?, false)
-    } else {
-        (generate_signing_secret(), true)
-    };
-
-    let (raw_secret, secret_generated) = if let Some(val) =
-        crate::config::get_secret_or_env(crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV)
-    {
-        (
-            validate_hex_64(crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV, &val)?,
-            false,
-        )
-    } else if let Some(val) = crate::config::get_secret_or_env("MASTER_SIGNING_SECRET") {
-        (validate_hex_64("MASTER_SIGNING_SECRET", &val)?, false)
-    } else {
-        (generate_signing_secret(), true)
-    };
+    let (raw_key, key_generated) =
+        resolve_master_credential(crate::config::INITIAL_MASTER_KEY_ENV, "MASTER_API_KEY")?;
+    let (raw_secret, secret_generated) = resolve_master_credential(
+        crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV,
+        "MASTER_SIGNING_SECRET",
+    )?;
 
     let mut hasher = Sha256::new();
     hasher.update(raw_key.as_bytes());

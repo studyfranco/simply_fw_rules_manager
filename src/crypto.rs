@@ -27,6 +27,9 @@ pub enum CryptoError {
     /// Configured encryption key is not 64 hex characters.
     #[error("invalid encryption key")]
     InvalidKey,
+    /// Configured encryption key source failed to load.
+    #[error("failed to load encryption key: {0}")]
+    SecretLoad(#[from] crate::config::SecretLoadError),
     /// Stored secret does not carry a recognised envelope prefix or is corrupt.
     #[error("malformed ciphertext")]
     MalformedCiphertext,
@@ -113,10 +116,13 @@ impl SecretCipher {
     /// and `/run/secrets/` Docker secrets.
     ///
     /// # Errors
-    /// Returns [`CryptoError::InvalidKey`] if the key is present but not 64 hex chars.
+    /// Returns [`CryptoError::SecretLoad`] if reading the configured secret source fails, or
+    /// [`CryptoError::InvalidKey`] if the key is present but not 64 hex chars.
     pub fn from_env() -> Result<Self, CryptoError> {
-        let configured = crate::config::get_secret_or_env(ENCRYPTION_KEY_ENV)
-            .or_else(|| crate::config::get_secret_or_env("SYNC_ENCRYPTION_KEY"));
+        let configured = match crate::config::get_secret_or_env(ENCRYPTION_KEY_ENV)? {
+            Some(val) => Some(val),
+            None => crate::config::get_secret_or_env("SYNC_ENCRYPTION_KEY")?,
+        };
         match configured {
             Some(raw) => Self::from_hex_key(raw.trim()),
             None => Ok(Self::Plaintext),

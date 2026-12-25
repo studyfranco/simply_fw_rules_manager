@@ -18,57 +18,274 @@ pub const INITIAL_MASTER_KEY_ENV: &str = "INITIAL_MASTER_KEY";
 /// Environment variable for initial Master HMAC signing secret.
 pub const INITIAL_MASTER_SIGNING_SECRET_ENV: &str = "INITIAL_MASTER_SIGNING_SECRET";
 
-fn read_nonempty_secret_file(path: &std::path::Path) -> Option<String> {
-    std::fs::read_to_string(path).ok().and_then(|content| {
-        let trimmed = content.trim();
-        (!trimmed.is_empty()).then(|| trimmed.to_owned())
-    })
+/// Maximum byte length accepted when reading a secret from `<VAR>_FILE` or `/run/secrets/<var>`.
+const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
+
+/// Origin of a secret lookup, kept free of raw filesystem paths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SecretSource {
+    /// Explicit `<VAR>_FILE` environment variable.
+    FileEnvVar,
+    /// Mounted secret entry under `/run/secrets/<var_lowercase>`.
+    DefaultSecretFile,
+    /// Direct `<VAR>` environment variable.
+    DirectEnvVar,
+}
+
+impl std::fmt::Display for SecretSource {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::FileEnvVar => f.write_str("configured *_FILE path"),
+            Self::DefaultSecretFile => f.write_str("mounted /run/secrets entry"),
+            Self::DirectEnvVar => f.write_str("environment variable"),
+        }
+    }
+}
+
+/// Failure modes when reading a secret from `<VAR>_FILE` or a mounted `/run/secrets/` entry.
+///
+/// Raw filesystem paths are intentionally omitted from every error message so diagnostics never
+/// echo operator file paths.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum SecretLoadError {
+    /// `<VAR>_FILE` was set to an empty or whitespace-only value.
+    #[error("{var_name}_FILE is set but empty")]
+    EmptyPath {
+        /// Environment variable name being resolved.
+        var_name: String,
+    },
+    /// The secret file could not be inspected, opened, or read.
+    #[error("failed to read {var_name} from {source_kind}: {reason}")]
+    Unreadable {
+        /// Environment variable name being resolved.
+        var_name: String,
+        /// Origin of the secret-file lookup.
+        source_kind: SecretSource,
+        /// I/O error classification (never the raw path).
+        reason: std::io::ErrorKind,
+    },
+    /// The target path was not a regular file.
+    #[error("{var_name} from {source_kind} is not a regular file")]
+    NotRegularFile {
+        /// Environment variable name being resolved.
+        var_name: String,
+        /// Origin of the secret-file lookup.
+        source_kind: SecretSource,
+    },
+    /// The secret file exceeded [`MAX_SECRET_FILE_BYTES`].
+    #[error(
+        "{var_name} from {source_kind} exceeds maximum secret size of {MAX_SECRET_FILE_BYTES} bytes"
+    )]
+    TooLarge {
+        /// Environment variable name being resolved.
+        var_name: String,
+        /// Origin of the secret-file lookup.
+        source_kind: SecretSource,
+    },
+    /// The secret file contents were not valid UTF-8.
+    #[error("{var_name} from {source_kind} is not valid UTF-8")]
+    InvalidUtf8 {
+        /// Environment variable name being resolved.
+        var_name: String,
+        /// Origin of the secret-file lookup.
+        source_kind: SecretSource,
+    },
+    /// The secret file was empty or whitespace-only after trimming.
+    #[error("{var_name} from {source_kind} is empty")]
+    Empty {
+        /// Environment variable name being resolved.
+        var_name: String,
+        /// Origin of the secret-file lookup.
+        source_kind: SecretSource,
+    },
+}
+
+#[cfg(unix)]
+fn open_secret_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    use std::os::unix::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK | libc::O_CLOEXEC)
+        .open(path)
+}
+
+#[cfg(not(unix))]
+fn open_secret_file(path: &std::path::Path) -> std::io::Result<std::fs::File> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput));
+    }
+    std::fs::File::open(path)
+}
+
+fn read_secret_file_optional(
+    var_name: &str,
+    path: &std::path::Path,
+    source_kind: SecretSource,
+    allow_not_found: bool,
+) -> Result<Option<String>, SecretLoadError> {
+    use std::io::Read;
+
+    let file = match open_secret_file(path) {
+        Ok(file) => file,
+        Err(err) if allow_not_found && err.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(None);
+        }
+        Err(err) => {
+            return Err(SecretLoadError::Unreadable {
+                var_name: var_name.to_owned(),
+                source_kind,
+                reason: err.kind(),
+            });
+        }
+    };
+    let meta = file.metadata().map_err(|err| SecretLoadError::Unreadable {
+        var_name: var_name.to_owned(),
+        source_kind,
+        reason: err.kind(),
+    })?;
+    if !meta.is_file() {
+        return Err(SecretLoadError::NotRegularFile {
+            var_name: var_name.to_owned(),
+            source_kind,
+        });
+    }
+
+    let mut bytes = Vec::new();
+    file.take(MAX_SECRET_FILE_BYTES.saturating_add(1))
+        .read_to_end(&mut bytes)
+        .map_err(|err| SecretLoadError::Unreadable {
+            var_name: var_name.to_owned(),
+            source_kind,
+            reason: err.kind(),
+        })?;
+    if u64::try_from(bytes.len()).unwrap_or(u64::MAX) > MAX_SECRET_FILE_BYTES {
+        return Err(SecretLoadError::TooLarge {
+            var_name: var_name.to_owned(),
+            source_kind,
+        });
+    }
+
+    let content = String::from_utf8(bytes).map_err(|_| SecretLoadError::InvalidUtf8 {
+        var_name: var_name.to_owned(),
+        source_kind,
+    })?;
+    let trimmed = content.trim();
+    if trimmed.is_empty() {
+        return Err(SecretLoadError::Empty {
+            var_name: var_name.to_owned(),
+            source_kind,
+        });
+    }
+    Ok(Some(trimmed.to_owned()))
+}
+
+fn resolve_secret_from_sources(
+    var_name: &str,
+    file_env: Option<&std::ffi::OsStr>,
+    default_path: &std::path::Path,
+    direct_env: Option<&str>,
+) -> Result<Option<String>, SecretLoadError> {
+    if let Some(raw_path) = file_env {
+        let path_buf = if let Some(path_str) = raw_path.to_str() {
+            let trimmed = path_str.trim();
+            if trimmed.is_empty() {
+                return Err(SecretLoadError::EmptyPath {
+                    var_name: var_name.to_owned(),
+                });
+            }
+            std::path::PathBuf::from(trimmed)
+        } else {
+            if raw_path.is_empty() {
+                return Err(SecretLoadError::EmptyPath {
+                    var_name: var_name.to_owned(),
+                });
+            }
+            std::path::PathBuf::from(raw_path)
+        };
+        return read_secret_file_optional(var_name, &path_buf, SecretSource::FileEnvVar, false);
+    }
+
+    if let Some(secret) = read_secret_file_optional(
+        var_name,
+        default_path,
+        SecretSource::DefaultSecretFile,
+        true,
+    )? {
+        return Ok(Some(secret));
+    }
+
+    Ok(direct_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned))
 }
 
 /// Reads a secret using an explicit environment-lookup closure and secrets directory.
-#[must_use]
+///
+/// Fails closed whenever `<VAR>_FILE` is set or opening `<secrets_dir>/<var_lowercase>` yields
+/// any error other than [`std::io::ErrorKind::NotFound`]. Error messages never echo raw paths.
+///
+/// # Errors
+/// Returns [`SecretLoadError`] if a configured `<VAR>_FILE` or mounted secret entry is missing,
+/// empty, unreadable, a symlink, non-regular, larger than 64 KiB, or invalid UTF-8.
 pub fn get_secret_from<F>(
     var_name: &str,
     lookup_env: F,
     secrets_dir: &std::path::Path,
-) -> Option<String>
+) -> Result<Option<String>, SecretLoadError>
 where
     F: Fn(&str) -> Option<String>,
 {
-    if let Some(file_path) = lookup_env(&format!("{var_name}_FILE")) {
-        let trimmed = file_path.trim();
-        if !trimmed.is_empty()
-            && let Some(secret) = read_nonempty_secret_file(std::path::Path::new(trimmed))
-        {
-            return Some(secret);
-        }
-    }
-
-    if let Some(secret) =
-        read_nonempty_secret_file(&secrets_dir.join(var_name.to_ascii_lowercase()))
-    {
-        return Some(secret);
-    }
-
-    lookup_env(var_name).and_then(|s| {
-        let t = s.trim();
-        (!t.is_empty()).then(|| t.to_owned())
-    })
+    let file_env = lookup_env(&format!("{var_name}_FILE")).map(std::ffi::OsString::from);
+    let default_path = secrets_dir.join(var_name.to_ascii_lowercase());
+    let direct_env = lookup_env(var_name);
+    resolve_secret_from_sources(
+        var_name,
+        file_env.as_deref(),
+        &default_path,
+        direct_env.as_deref(),
+    )
 }
 
-/// Reads a secret from an environment variable pointing to a file (`_FILE`),
-/// directly from `/run/secrets/<name>`, or from a direct environment variable.
+fn decode_direct_env(
+    var_name: &str,
+    value: Option<std::ffi::OsString>,
+) -> Result<Option<String>, SecretLoadError> {
+    match value {
+        Some(raw) => raw
+            .into_string()
+            .map(Some)
+            .map_err(|_| SecretLoadError::InvalidUtf8 {
+                var_name: var_name.to_owned(),
+                source_kind: SecretSource::DirectEnvVar,
+            }),
+        None => Ok(None),
+    }
+}
+
+/// Reads a secret from `<VAR>_FILE`, `/run/secrets/<var_lowercase>`, or `<VAR>`.
 ///
 /// Precedence:
-/// 1. `<VAR_NAME>_FILE` path content (if set, non-empty, and file exists)
-/// 2. `/run/secrets/<lowercase_var_name>` (if file exists)
-/// 3. `<VAR_NAME>` direct environment variable (if set and non-empty)
-#[must_use]
-pub fn get_secret_or_env(var_name: &str) -> Option<String> {
-    get_secret_from(
+/// 1. `<VAR_NAME>_FILE` path content (fails closed on any error)
+/// 2. `/run/secrets/<lowercase_var_name>` (fails closed on any error other than `NotFound`)
+/// 3. `<VAR_NAME>` direct environment variable (if set and non-empty; fails closed on non-UTF-8)
+///
+/// # Errors
+/// Returns [`SecretLoadError`] if a configured `<VAR>_FILE` or mounted `/run/secrets/` entry is
+/// missing, empty, unreadable, a symlink, non-regular, larger than 64 KiB, or invalid UTF-8, or if
+/// `<VAR>` contains invalid UTF-8.
+pub fn get_secret_or_env(var_name: &str) -> Result<Option<String>, SecretLoadError> {
+    let file_env = std::env::var_os(format!("{var_name}_FILE"));
+    let default_path =
+        std::path::PathBuf::from(format!("/run/secrets/{}", var_name.to_ascii_lowercase()));
+    let direct_env = decode_direct_env(var_name, std::env::var_os(var_name))?;
+    resolve_secret_from_sources(
         var_name,
-        |key| std::env::var(key).ok(),
-        std::path::Path::new("/run/secrets"),
+        file_env.as_deref(),
+        &default_path,
+        direct_env.as_deref(),
     )
 }
 
@@ -484,7 +701,7 @@ mod tests {
         let test_var = "TEST_SECRET_DIRECT_VAL_123";
         env_map.insert(test_var.to_owned(), "direct_secret_value".to_owned());
         assert_eq!(
-            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir).unwrap(),
             Some("direct_secret_value".to_owned())
         );
 
@@ -495,7 +712,7 @@ mod tests {
         )
         .unwrap();
         assert_eq!(
-            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir).unwrap(),
             Some("dir_secret".to_owned())
         );
 
@@ -504,8 +721,118 @@ mod tests {
         std::fs::write(&file_path, "file_secret_value\n").unwrap();
         env_map.insert(format!("{test_var}_FILE"), file_path.display().to_string());
         assert_eq!(
-            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir).unwrap(),
             Some("file_secret_value".to_owned())
         );
+    }
+
+    #[test]
+    fn get_secret_from_fails_closed_on_invalid_file_env_and_does_not_echo_path() {
+        let temp_dir = tempfile::tempdir().unwrap();
+        let secrets_dir = temp_dir.path().join("run_secrets");
+        std::fs::create_dir_all(&secrets_dir).unwrap();
+        let test_var = "FAIL_CLOSED_SECRET";
+
+        // Empty <VAR>_FILE fails closed even when direct env is set
+        let mut env_map = std::collections::BTreeMap::new();
+        env_map.insert(test_var.to_owned(), "direct".to_owned());
+        env_map.insert(format!("{test_var}_FILE"), "   ".to_owned());
+        assert!(matches!(
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            Err(SecretLoadError::EmptyPath { .. })
+        ));
+
+        // Missing <VAR>_FILE fails closed and omits raw path
+        let missing_path = temp_dir.path().join("does-not-exist-sensitive-name");
+        env_map.insert(
+            format!("{test_var}_FILE"),
+            missing_path.display().to_string(),
+        );
+        let err = get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir)
+            .expect_err("missing _FILE must fail closed");
+        assert!(!err.to_string().contains("does-not-exist-sensitive-name"));
+
+        // Empty file after trim fails closed
+        let empty_path = temp_dir.path().join("empty_secret");
+        std::fs::write(&empty_path, " \n\t ").unwrap();
+        env_map.insert(format!("{test_var}_FILE"), empty_path.display().to_string());
+        assert!(matches!(
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            Err(SecretLoadError::Empty { .. })
+        ));
+
+        // Invalid UTF-8 fails closed
+        let bad_utf8_path = temp_dir.path().join("bad_utf8_secret");
+        std::fs::write(&bad_utf8_path, [0xff, 0xfe]).unwrap();
+        env_map.insert(
+            format!("{test_var}_FILE"),
+            bad_utf8_path.display().to_string(),
+        );
+        assert!(matches!(
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            Err(SecretLoadError::InvalidUtf8 { .. })
+        ));
+
+        // Oversized (>64 KiB) file fails closed; exact 64 KiB boundary succeeds
+        let exact_path = temp_dir.path().join("exact_secret");
+        std::fs::write(&exact_path, vec![b'a'; 64 * 1024]).unwrap();
+        env_map.insert(format!("{test_var}_FILE"), exact_path.display().to_string());
+        assert_eq!(
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir)
+                .unwrap()
+                .map(|s| s.len()),
+            Some(64 * 1024)
+        );
+
+        let big_path = temp_dir.path().join("big_secret");
+        std::fs::write(&big_path, vec![b'a'; (64 * 1024) + 1]).unwrap();
+        env_map.insert(format!("{test_var}_FILE"), big_path.display().to_string());
+        assert!(matches!(
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            Err(SecretLoadError::TooLarge { .. })
+        ));
+
+        // Directory (non-regular file) fails closed with NotRegularFile
+        let dir_path = temp_dir.path().join("dir_secret");
+        std::fs::create_dir_all(&dir_path).unwrap();
+        env_map.insert(format!("{test_var}_FILE"), dir_path.display().to_string());
+        assert!(matches!(
+            get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir),
+            Err(SecretLoadError::NotRegularFile { .. })
+        ));
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::ffi::OsStringExt;
+
+            // Non-UTF-8 direct environment variable fails closed
+            let non_utf8_env = std::ffi::OsString::from_vec(vec![0xff, 0xfe]);
+            assert!(matches!(
+                decode_direct_env(test_var, Some(non_utf8_env)),
+                Err(SecretLoadError::InvalidUtf8 {
+                    source_kind: SecretSource::DirectEnvVar,
+                    ..
+                })
+            ));
+
+            let target_path = temp_dir.path().join("target_secret");
+            std::fs::write(&target_path, "secret-value").unwrap();
+            let link_path = temp_dir.path().join("link_secret");
+            std::os::unix::fs::symlink(&target_path, &link_path).unwrap();
+
+            // Symlink via <VAR>_FILE fails closed via O_NOFOLLOW
+            env_map.insert(format!("{test_var}_FILE"), link_path.display().to_string());
+            let err = get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir)
+                .expect_err("symlink via _FILE must fail closed via O_NOFOLLOW");
+            assert!(!err.to_string().contains("link_secret"));
+
+            // Symlink at default /run/secrets/<var_lowercase> fails closed via O_NOFOLLOW
+            env_map.remove(&format!("{test_var}_FILE"));
+            let default_link = secrets_dir.join(test_var.to_ascii_lowercase());
+            std::os::unix::fs::symlink(&target_path, &default_link).unwrap();
+            let err = get_secret_from(test_var, |k| env_map.get(k).cloned(), &secrets_dir)
+                .expect_err("symlink at default secret path must fail closed via O_NOFOLLOW");
+            assert!(!err.to_string().contains("target_secret"));
+        }
     }
 }

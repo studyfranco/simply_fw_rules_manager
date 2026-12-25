@@ -47,8 +47,11 @@ services:
     pids_limit: 128
     tmpfs:
       - /tmp:noexec,nosuid,nodev,mode=1777
-    ports:
-      - "127.0.0.1:3004:3000"
+    # Host `ports:` mappings are intentionally omitted here because Docker Engine disables NAT /
+    # port forwarding on `internal: true` bridges. For local dev without a reverse proxy, add a
+    # `docker-compose.override.yml` attaching a non-internal bridge with:
+    #   ports:
+    #     - "127.0.0.1:3004:3000"
     environment:
       - DATABASE_URL=sqlite://data/simply_fw_rules_manager.db?mode=rwc
       - RUST_LOG=info
@@ -74,3 +77,4 @@ services:
 networks:
   isolate:
     driver: bridge
+    internal: true

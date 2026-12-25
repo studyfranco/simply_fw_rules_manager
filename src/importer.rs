@@ -69,9 +69,54 @@ fn json_set<T: serde::Serialize>(val: &T) -> ActiveValue<String> {
     Set(serde_json::to_string(val).unwrap_or_default())
 }
 
+fn resolve_import_cipher(
+    result: Result<crate::crypto::SecretCipher, crate::crypto::CryptoError>,
+) -> Result<crate::crypto::SecretCipher, sea_orm::DbErr> {
+    result.map_err(|e| {
+        tracing::error!("Refusing firewall import: invalid encryption configuration: {e}");
+        sea_orm::DbErr::Custom(format!("invalid encryption configuration: {e}"))
+    })
+}
+
+fn load_sealed_secret(
+    cipher: &crate::crypto::SecretCipher,
+    var_name: &str,
+) -> Result<Option<String>, sea_orm::DbErr> {
+    let Some(raw) = crate::config::get_secret_or_env(var_name)
+        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
+    else {
+        return Ok(None);
+    };
+    cipher
+        .seal(&raw)
+        .map(Some)
+        .map_err(|e| sea_orm::DbErr::Custom(format!("failed to seal {var_name}: {e}")))
+}
+
+struct ResolvedHookSecrets {
+    url: Option<String>,
+    sealed_api_key: Option<String>,
+    sealed_signing_secret: Option<String>,
+}
+
+fn resolve_hook_secrets_from_env() -> Result<ResolvedHookSecrets, sea_orm::DbErr> {
+    let cipher = resolve_import_cipher(crate::crypto::SecretCipher::from_env())?;
+    let sealed_api_key = load_sealed_secret(&cipher, "HOOK_EXECUTOR_API_KEY")?;
+    let sealed_signing_secret = load_sealed_secret(&cipher, "HOOK_EXECUTOR_SIGNING_SECRET")?;
+    let url = crate::config::get_secret_or_env("HOOK_EXECUTOR_URL")
+        .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
+        .map(|raw| crate::api::system::redact_url_credentials(&raw));
+    Ok(ResolvedHookSecrets {
+        url,
+        sealed_api_key,
+        sealed_signing_secret,
+    })
+}
+
 async fn upsert_imported_settings(
     db: &DatabaseConnection,
     parsed: ParsedFirewallSettings,
+    hook_secrets: ResolvedHookSecrets,
     now: OffsetDateTime,
 ) -> Result<(), sea_orm::DbErr> {
     let output_dir = crate::api::system::default_output_dir();
@@ -81,13 +126,6 @@ async fn upsert_imported_settings(
         .filter(|s| !s.is_empty())
         .unwrap_or_else(|| "scripts_etc/firewall.tools".to_owned());
     let docker_endpoint = crate::docker::default_docker_endpoint();
-
-    let cipher =
-        crate::crypto::SecretCipher::from_env().unwrap_or(crate::crypto::SecretCipher::Plaintext);
-    let sealed_api_key = crate::config::get_secret_or_env("HOOK_EXECUTOR_API_KEY")
-        .and_then(|raw| cipher.seal(&raw).ok());
-    let sealed_signing_secret = crate::config::get_secret_or_env("HOOK_EXECUTOR_SIGNING_SECRET")
-        .and_then(|raw| cipher.seal(&raw).ok());
 
     let settings_model = fw_settings::ActiveModel {
         id: Set(1),
@@ -113,10 +151,9 @@ async fn upsert_imported_settings(
         docker_endpoint: Set(docker_endpoint),
         output_dir: Set(output_dir),
         tools_script_path: Set(tools_path),
-        hook_executor_url: Set(crate::config::get_secret_or_env("HOOK_EXECUTOR_URL")
-            .map(|raw| crate::api::system::redact_url_credentials(&raw))),
-        hook_executor_api_key: Set(sealed_api_key),
-        hook_executor_signing_secret: Set(sealed_signing_secret),
+        hook_executor_url: Set(hook_secrets.url),
+        hook_executor_api_key: Set(hook_secrets.sealed_api_key),
+        hook_executor_signing_secret: Set(hook_secrets.sealed_signing_secret),
         hook_reload_name: Set("firewall-reload".to_owned()),
         hook_update_containers_name: Set("docker-update-containers".to_owned()),
         updated_at: Set(now),
@@ -280,6 +317,8 @@ pub async fn import_from_directory(
     let get_list_raw = read_or_default("firewall.get.list", DEFAULT_GET_LIST);
 
     let mut parsed = parse_firewall_settings(&settings_raw);
+    // Validate and seal encryption/hook secrets before any destructive table replacement.
+    let hook_secrets = resolve_hook_secrets_from_env()?;
 
     if replace_existing {
         fw_docker_inter_rule::Entity::delete_many().exec(db).await?;
@@ -290,7 +329,7 @@ pub async fn import_from_directory(
     let now = OffsetDateTime::now_utc();
     let docker_access = std::mem::take(&mut parsed.docker_access_between_them);
     let zone_rules = std::mem::take(&mut parsed.zone_rules);
-    upsert_imported_settings(db, parsed, now).await?;
+    upsert_imported_settings(db, parsed, hook_secrets, now).await?;
     let docker_inter_count = insert_imported_docker_rules(db, &docker_access, now).await?;
     let zone_count = insert_imported_zone_rules(db, zone_rules, now).await?;
     upsert_imported_special_rules(db, &special_raw, now).await?;
@@ -644,5 +683,17 @@ WWopenPortUDP=("53" "123")
             "OpenPortsUDP".to_owned(),
             "123".to_owned()
         )));
+    }
+
+    #[test]
+    fn resolve_import_cipher_fails_closed_on_invalid_config() {
+        let err = resolve_import_cipher(Err(crate::crypto::CryptoError::InvalidKey))
+            .err()
+            .expect("invalid encryption key must fail closed");
+        assert!(err.to_string().contains("invalid encryption configuration"));
+        assert!(matches!(
+            resolve_import_cipher(Ok(crate::crypto::SecretCipher::Plaintext)),
+            Ok(crate::crypto::SecretCipher::Plaintext)
+        ));
     }
 }

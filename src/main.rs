@@ -22,7 +22,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .init();
 
-    let db_url = get_secret_or_env("DATABASE_URL")
+    let db_url = get_secret_or_env("DATABASE_URL")?
         .unwrap_or_else(|| "sqlite://data/simply_fw_rules_manager.db?mode=rwc".to_owned());
     if let Some(sqlite_path) = db_url
         .strip_prefix("sqlite://")
