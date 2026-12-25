@@ -373,18 +373,194 @@ pub fn validate_safe_path(field: &str, raw: &str) -> Result<String, AppError> {
     Ok(trimmed.to_owned())
 }
 
-/// Validates Docker daemon endpoint (`unix:///...`, `http://...`, `https://...`, `tcp://...`).
+const ALLOWED_DOCKER_SOCKETS: &[&str] = &[
+    "/var/run/docker.sock",
+    "/run/docker.sock",
+    "/var/run/docker-socket-proxy.sock",
+];
+
+const ALLOWED_DOCKER_TCP_PROXY_HOSTS: &[&str] = &["dockersocprox", "socket-proxy", "socket_proxy"];
+
+fn normalize_endpoint_for_compare(raw: &str) -> &str {
+    raw.trim().trim_end_matches('/')
+}
+
+/// Returns `true` when `ALLOW_PRIVATE_DOCKER_ENDPOINT` explicitly opts into private/loopback
+/// Docker HTTP/TCP endpoints.
+#[must_use]
+pub fn allow_private_docker_endpoint() -> bool {
+    std::env::var("ALLOW_PRIVATE_DOCKER_ENDPOINT")
+        .is_ok_and(|v| v.trim().eq_ignore_ascii_case("true") || v.trim() == "1")
+}
+
+/// Returns `true` when `raw` matches the boot-time `DOCKER_ENDPOINT` environment variable.
+#[must_use]
+pub fn is_docker_endpoint_env_trusted(raw: &str) -> bool {
+    std::env::var("DOCKER_ENDPOINT").is_ok_and(|env_ep| {
+        let env_norm = normalize_endpoint_for_compare(&env_ep);
+        !env_norm.is_empty() && normalize_endpoint_for_compare(raw) == env_norm
+    })
+}
+
+/// Returns `true` if `ip` is a cloud metadata / link-local, `0.0.0.0/8`, CGNAT
+/// (`100.64.0.0/10`, incl. `100.100.100.200`), AWS IPv6 IMDS (`fd00:ec2::254`), broadcast,
+/// multicast, or reserved address that must never be targeted by Docker endpoint discovery
+/// (even on `tcp://`).
+#[must_use]
+pub fn is_always_blocked_docker_ip(ip: IpAddr) -> bool {
+    match ip.to_canonical() {
+        IpAddr::V4(v4) => {
+            let [a, b, _, _] = v4.octets();
+            let is_this_network = a == 0;
+            let is_cgnat = a == 100 && (64..=127).contains(&b);
+            v4.is_link_local()
+                || is_this_network
+                || is_cgnat
+                || v4.is_broadcast()
+                || v4.is_multicast()
+                || a >= 240
+        }
+        IpAddr::V6(v6) => {
+            let is_aws_imds = v6.segments() == [0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254];
+            v6.is_unicast_link_local() || v6.is_unspecified() || v6.is_multicast() || is_aws_imds
+        }
+    }
+}
+
+fn check_docker_tcp_host(
+    http_equiv: &str,
+    allow_loopback: bool,
+) -> Result<(String, u16, Option<IpAddr>), AppError> {
+    let parsed = Url::parse(http_equiv)
+        .map_err(|_| AppError::InvalidInput("Invalid docker_endpoint URL".to_owned()))?;
+    let host_str = parsed
+        .host_str()
+        .ok_or_else(|| AppError::InvalidInput("docker_endpoint missing host".to_owned()))?;
+    let clean_host = host_str
+        .trim_start_matches('[')
+        .trim_end_matches(']')
+        .to_owned();
+    let trimmed_host = clean_host.trim_end_matches('.');
+    let port = parsed.port().ok_or_else(|| {
+        AppError::InvalidInput("docker_endpoint tcp:// must specify a port".to_owned())
+    })?;
+    if let Ok(ip) = trimmed_host.parse::<IpAddr>() {
+        if is_always_blocked_docker_ip(ip) || (!allow_loopback && ip.to_canonical().is_loopback()) {
+            return Err(AppError::InvalidInput(format!(
+                "docker_endpoint host IP '{ip}' is in a restricted range"
+            )));
+        }
+        return Ok((trimmed_host.to_owned(), port, Some(ip)));
+    }
+    let lower = trimmed_host.to_ascii_lowercase();
+    if lower.is_empty()
+        || (!allow_loopback && (lower == "localhost" || lower.ends_with(".localhost")))
+    {
+        return Err(AppError::InvalidInput(format!(
+            "docker_endpoint host '{clean_host}' is restricted"
+        )));
+    }
+    Ok((clean_host, port, None))
+}
+
+/// Resolves DNS for a Docker HTTP/TCP endpoint and validates every address before connecting.
+///
+/// For `is_tcp == true` (`tcp://` socket-proxy on `isolate`), RFC1918/ULA private addresses are
+/// permitted while link-local/metadata (`169.254.0.0/16`, `fe80::/10`), unspecified, broadcast,
+/// multicast, reserved, and (unless `allow_private`) loopback addresses are rejected.
+/// For `http://` / `https://`, full [`resolve_safe_blocklist_addrs`] rules apply unless
+/// `allow_private` is `true` (though link-local/metadata remain blocked unconditionally).
 ///
 /// # Errors
-/// Returns [`AppError::InvalidInput`] if malformed or containing unsafe shell characters.
-pub fn validate_docker_endpoint(raw: &str) -> Result<String, AppError> {
+/// Returns [`AppError::InvalidInput`] on restricted targets or [`AppError::Upstream`] on DNS failure.
+pub async fn resolve_safe_docker_addrs(
+    base_url: &str,
+    is_tcp: bool,
+    allow_private: bool,
+) -> Result<Option<(String, Vec<SocketAddr>)>, AppError> {
+    if !is_tcp && !allow_private {
+        return resolve_safe_blocklist_addrs(base_url, false).await;
+    }
+
+    let (clean_host, port, literal_ip) = if is_tcp {
+        check_docker_tcp_host(base_url, allow_private)?
+    } else {
+        let parsed = Url::parse(base_url)
+            .map_err(|_| AppError::InvalidInput("Invalid docker_endpoint URL".to_owned()))?;
+        let host_str = parsed
+            .host_str()
+            .ok_or_else(|| AppError::InvalidInput("docker_endpoint missing host".to_owned()))?;
+        let clean = host_str
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .to_owned();
+        let port = parsed.port_or_known_default().unwrap_or(80);
+        let lit = clean.trim_end_matches('.').parse::<IpAddr>().ok();
+        if let Some(ip) = lit
+            && is_always_blocked_docker_ip(ip)
+        {
+            return Err(AppError::InvalidInput(format!(
+                "docker_endpoint host IP '{ip}' is in a restricted range"
+            )));
+        }
+        (clean, port, lit)
+    };
+
+    if let Some(ip) = literal_ip {
+        return Ok(Some((clean_host, vec![SocketAddr::new(ip, port)])));
+    }
+
+    let resolved: Vec<SocketAddr> = tokio::net::lookup_host((clean_host.as_str(), port))
+        .await
+        .map_err(|e| AppError::Upstream(format!("DNS lookup failed for {clean_host}: {e}")))?
+        .collect();
+    if resolved.is_empty() {
+        return Err(AppError::Upstream(format!(
+            "DNS lookup returned no addresses for {clean_host}"
+        )));
+    }
+    for sa in &resolved {
+        let ip = sa.ip();
+        if is_always_blocked_docker_ip(ip)
+            || (is_tcp && !allow_private && ip.to_canonical().is_loopback())
+        {
+            return Err(AppError::InvalidInput(format!(
+                "docker_endpoint host '{clean_host}' resolved to restricted IP {ip}"
+            )));
+        }
+    }
+    Ok(Some((clean_host, resolved)))
+}
+
+/// Validates Docker daemon endpoint against explicit socket/proxy allowlists and SSRF restrictions,
+/// keeping approved `tcp://` socket-proxy hosts on port `2375` usable on `isolate` while
+/// unconditionally blocking link-local/metadata addresses (`169.254.0.0/16`, `100.64.0.0/10`,
+/// `fe80::/10`, `fd00:ec2::254`, `0.0.0.0/8`, unspecified, multicast, broadcast).
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] if malformed, unsafe, using an unapproved Unix socket,
+/// specifying a non-empty URL path, or targeting a restricted host/port.
+pub fn validate_docker_endpoint_with(
+    raw: &str,
+    configured_endpoint: Option<&str>,
+    allow_private: bool,
+) -> Result<String, AppError> {
     let trimmed = raw.trim();
     if trimmed.is_empty() || has_shell_metachars(trimmed, false) {
         return Err(AppError::InvalidInput(
             "docker_endpoint contains invalid characters".to_owned(),
         ));
     }
-    if let Some(socket_path) = trimmed.strip_prefix("unix://") {
+
+    let env_match = configured_endpoint.is_some_and(|env_ep| {
+        let env_norm = normalize_endpoint_for_compare(env_ep);
+        !env_norm.is_empty() && normalize_endpoint_for_compare(trimmed) == env_norm
+    });
+
+    if let Some(socket_path) = trimmed
+        .strip_prefix("unix://")
+        .or_else(|| trimmed.starts_with('/').then_some(trimmed))
+    {
         if !socket_path.starts_with('/')
             || Path::new(socket_path)
                 .components()
@@ -394,16 +570,87 @@ pub fn validate_docker_endpoint(raw: &str) -> Result<String, AppError> {
                 "docker_endpoint unix:// path must be absolute without '..'".to_owned(),
             ));
         }
+        if !ALLOWED_DOCKER_SOCKETS.contains(&socket_path) && !env_match {
+            return Err(AppError::InvalidInput(format!(
+                "docker_endpoint socket '{socket_path}' is not in the permitted allowlist"
+            )));
+        }
         return Ok(trimmed.to_owned());
     }
+
     let parsed = Url::parse(trimmed)
         .map_err(|_| AppError::InvalidInput("Invalid docker_endpoint URL".to_owned()))?;
-    match parsed.scheme() {
-        "http" | "https" | "tcp" if parsed.has_host() => Ok(trimmed.to_owned()),
-        _ => Err(AppError::InvalidInput(
+    if !matches!(parsed.scheme(), "http" | "https" | "tcp") || !parsed.has_host() {
+        return Err(AppError::InvalidInput(
             "docker_endpoint must use unix://, http://, https://, or tcp://".to_owned(),
-        )),
+        ));
     }
+    if !parsed.username().is_empty() || parsed.password().is_some() {
+        return Err(AppError::InvalidInput(
+            "docker_endpoint must not embed credentials in the URL".to_owned(),
+        ));
+    }
+    if parsed.query().is_some() || parsed.fragment().is_some() {
+        return Err(AppError::InvalidInput(
+            "docker_endpoint must not include query strings or fragments".to_owned(),
+        ));
+    }
+    if !matches!(parsed.path(), "" | "/") {
+        return Err(AppError::InvalidInput(
+            "docker_endpoint must not include a URL path".to_owned(),
+        ));
+    }
+
+    let http_equiv = match trimmed.get(..6).zip(trimmed.get(6..)) {
+        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("tcp://") => {
+            format!("http://{rest}")
+        }
+        _ => trimmed.to_owned(),
+    };
+
+    if parsed.scheme() == "tcp" {
+        // Always block metadata/link-local/0.0.0.0/8/CGNAT/AWS-IMDS even on tcp://; allow
+        // loopback only with opt-in or env match, and restrict host/port to approved socket
+        // proxies unless explicitly opted in or matching DOCKER_ENDPOINT.
+        let (clean_host, port, _) = check_docker_tcp_host(&http_equiv, allow_private || env_match)?;
+        if !allow_private && !env_match {
+            let host_norm = clean_host.trim_end_matches('.').to_ascii_lowercase();
+            if !ALLOWED_DOCKER_TCP_PROXY_HOSTS.contains(&host_norm.as_str()) || port != 2375 {
+                return Err(AppError::InvalidInput(format!(
+                    "docker_endpoint tcp://{clean_host}:{port} is not an allowed socket-proxy host/port"
+                )));
+            }
+        }
+    } else if let Some(host_str) = parsed.host_str()
+        && let Ok(ip) = host_str
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .trim_end_matches('.')
+            .parse::<IpAddr>()
+        && is_always_blocked_docker_ip(ip)
+    {
+        return Err(AppError::InvalidInput(format!(
+            "docker_endpoint host IP '{ip}' is in a restricted range"
+        )));
+    } else if !allow_private && !env_match {
+        let _ = check_ssrf_host(&http_equiv)?;
+    }
+
+    Ok(trimmed.to_owned())
+}
+
+/// Validates Docker daemon endpoint (`unix:///...`, `http://...`, `https://...`, `tcp://...`)
+/// using the current environment's `DOCKER_ENDPOINT` and `ALLOW_PRIVATE_DOCKER_ENDPOINT`.
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] if malformed, unsafe, or disallowed.
+pub fn validate_docker_endpoint(raw: &str) -> Result<String, AppError> {
+    let env_endpoint = std::env::var("DOCKER_ENDPOINT").ok();
+    validate_docker_endpoint_with(
+        raw,
+        env_endpoint.as_deref(),
+        allow_private_docker_endpoint(),
+    )
 }
 
 /// Validates an HTTP/HTTPS URL and ensures it contains no Bash metacharacters or userinfo.
@@ -446,15 +693,16 @@ pub fn validate_http_url(field: &str, raw: &str) -> Result<String, AppError> {
 pub fn is_non_public_ip(ip: IpAddr) -> bool {
     match ip.to_canonical() {
         IpAddr::V4(v4) => {
-            let [a, b, _, _] = v4.octets();
+            let [a, b, c, _] = v4.octets();
+            let is_this_network = a == 0;
             let is_cgnat = a == 100 && (64..=127).contains(&b);
             let is_benchmark = a == 198 && (b == 18 || b == 19);
-            let is_ietf_protocol = a == 192 && b == 0 && v4.octets()[2] == 0;
+            let is_ietf_protocol = a == 192 && b == 0 && c == 0;
             let is_reserved = a >= 240;
             v4.is_loopback()
                 || v4.is_private()
                 || v4.is_link_local()
-                || v4.is_unspecified()
+                || is_this_network
                 || v4.is_broadcast()
                 || v4.is_multicast()
                 || v4.is_documentation()
@@ -629,6 +877,250 @@ pub fn confine_import_dir(raw_dir: &str) -> Result<PathBuf, AppError> {
     ))
 }
 
+fn parse_env_dir_list(var_name: &str) -> Vec<PathBuf> {
+    std::env::var(var_name)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(PathBuf::from)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn canonicalize_with_tail(path: &Path) -> Result<PathBuf, AppError> {
+    let mut existing = path;
+    let mut tail: Vec<std::ffi::OsString> = Vec::new();
+    let resolved_base = loop {
+        match std::fs::symlink_metadata(existing) {
+            Ok(meta) => {
+                if meta.file_type().is_symlink() {
+                    // Reject dangling symlinks and symlink loops immediately while allowing
+                    // existing system ancestor symlinks (e.g. `/var/run` -> `/run`) to resolve
+                    // so callers can check confinement and reject symlinks at or under the root.
+                    break std::fs::canonicalize(existing).map_err(|_| {
+                        AppError::InvalidInput(format!(
+                            "Path '{}' must not be a symlink",
+                            existing.display()
+                        ))
+                    })?;
+                }
+                break std::fs::canonicalize(existing).map_err(|e| {
+                    AppError::InvalidInput(format!(
+                        "Cannot access path '{}': {e}",
+                        existing.display()
+                    ))
+                })?;
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                if let Some(name) = existing.file_name() {
+                    tail.push(name.to_os_string());
+                }
+                let Some(parent) = existing.parent() else {
+                    return Err(AppError::InvalidInput(format!(
+                        "Cannot resolve path '{}'",
+                        path.display()
+                    )));
+                };
+                if parent.as_os_str().is_empty() {
+                    return Err(AppError::InvalidInput(format!(
+                        "Cannot resolve path '{}'",
+                        path.display()
+                    )));
+                }
+                existing = parent;
+            }
+            Err(e) => {
+                return Err(AppError::InvalidInput(format!(
+                    "Cannot access path '{}': {e}",
+                    existing.display()
+                )));
+            }
+        }
+    };
+
+    let mut resolved = resolved_base;
+    for segment in tail.into_iter().rev() {
+        resolved.push(segment);
+    }
+    Ok(resolved)
+}
+
+fn has_symlink_at_or_under_root(path: &Path, canon_base: &Path) -> bool {
+    for ancestor in path.ancestors() {
+        let Ok(meta) = std::fs::symlink_metadata(ancestor) else {
+            continue;
+        };
+        if !meta.file_type().is_symlink() {
+            continue;
+        }
+        if ancestor == path {
+            return true;
+        }
+        let Some(parent) = ancestor.parent() else {
+            continue;
+        };
+        if let Ok(canon_parent) = std::fs::canonicalize(parent)
+            && canon_parent.starts_with(canon_base)
+        {
+            return true;
+        }
+    }
+    false
+}
+
+/// Returns the default permitted root directories for generated firewall files:
+/// `"/etc/firewall"`, the resolved `FW_OUTPUT_DIR`, and any comma-separated entries in
+/// `FW_ALLOWED_OUTPUT_DIRS`.
+#[must_use]
+pub fn default_allowed_output_roots() -> Vec<PathBuf> {
+    let mut roots = vec![
+        PathBuf::from("/etc/firewall"),
+        PathBuf::from(crate::api::system::default_output_dir()),
+    ];
+    roots.extend(parse_env_dir_list("FW_ALLOWED_OUTPUT_DIRS"));
+    roots
+}
+
+/// Validates and confines `output_dir` strictly inside `allowed_roots`, rejecting traversal,
+/// relative paths, non-directory targets, and symlink escapes.
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] on malformed/relative/non-directory paths, or
+/// [`AppError::Forbidden`] if the canonical path escapes `allowed_roots`.
+pub fn confine_output_dir_with(
+    raw_dir: &str,
+    allowed_roots: &[PathBuf],
+) -> Result<PathBuf, AppError> {
+    let clean = validate_safe_path("output_dir", raw_dir)?;
+    let candidate = Path::new(&clean);
+    if !candidate.is_absolute() {
+        return Err(AppError::InvalidInput(
+            "output_dir must be an absolute path".to_owned(),
+        ));
+    }
+    if candidate.exists() && !candidate.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "output_dir '{}' is not a directory",
+            candidate.display()
+        )));
+    }
+
+    let canon_target = canonicalize_with_tail(candidate)?;
+    for base in allowed_roots {
+        if let Ok(canon_base) = canonicalize_with_tail(base)
+            && canon_target.starts_with(&canon_base)
+        {
+            if has_symlink_at_or_under_root(candidate, &canon_base) {
+                return Err(AppError::InvalidInput(format!(
+                    "output_dir '{}' must not contain symlinks",
+                    candidate.display()
+                )));
+            }
+            return Ok(canon_target);
+        }
+    }
+
+    Err(AppError::Forbidden(
+        "output_dir is outside permitted firewall output roots".to_owned(),
+    ))
+}
+
+/// Validates and confines `output_dir` using [`default_allowed_output_roots`].
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] or [`AppError::Forbidden`] if unsafe or outside allowed roots.
+pub fn confine_output_dir(raw_dir: &str) -> Result<PathBuf, AppError> {
+    confine_output_dir_with(raw_dir, &default_allowed_output_roots())
+}
+
+/// Returns the default permitted directories and optional exact `FW_TOOLS_PATH` override for
+/// `tools_script_path`.
+#[must_use]
+pub fn default_allowed_tools_config() -> (Vec<PathBuf>, Option<PathBuf>) {
+    let mut dirs = vec![PathBuf::from("/etc/firewall")];
+    if let Ok(cwd) = std::env::current_dir() {
+        dirs.push(cwd.join("scripts_etc"));
+    }
+    dirs.extend(parse_env_dir_list("FW_ALLOWED_TOOLS_DIRS"));
+    let exact = std::env::var("FW_TOOLS_PATH")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from);
+    (dirs, exact)
+}
+
+/// Validates and confines `tools_script_path` strictly inside `allowed_dirs` or matching
+/// `exact_tool_path`, rejecting traversal, directory targets, and symlink escapes.
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] on malformed/directory paths, or [`AppError::Forbidden`]
+/// if the canonical path escapes permitted roots.
+pub fn confine_tools_script_path_with(
+    raw_path: &str,
+    allowed_dirs: &[PathBuf],
+    exact_tool_path: Option<&Path>,
+) -> Result<PathBuf, AppError> {
+    let clean = validate_safe_path("tools_script_path", raw_path)?;
+    let raw_candidate = Path::new(&clean);
+    let candidate = if raw_candidate.is_absolute() {
+        raw_candidate.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map_err(|_| AppError::Internal)?
+            .join(raw_candidate)
+    };
+    if candidate.exists() && candidate.is_dir() {
+        return Err(AppError::InvalidInput(format!(
+            "tools_script_path '{}' must reference a file, not a directory",
+            candidate.display()
+        )));
+    }
+
+    let canon_target = canonicalize_with_tail(&candidate)?;
+    if let Some(exact) = exact_tool_path
+        && let Ok(canon_exact) = canonicalize_with_tail(exact)
+        && canon_target == canon_exact
+    {
+        if std::fs::symlink_metadata(&candidate).is_ok_and(|m| m.file_type().is_symlink()) {
+            return Err(AppError::InvalidInput(format!(
+                "tools_script_path '{}' must not be a symlink",
+                candidate.display()
+            )));
+        }
+        return Ok(canon_target);
+    }
+    for base in allowed_dirs {
+        if let Ok(canon_base) = canonicalize_with_tail(base)
+            && canon_target.starts_with(&canon_base)
+        {
+            if has_symlink_at_or_under_root(&candidate, &canon_base) {
+                return Err(AppError::InvalidInput(format!(
+                    "tools_script_path '{}' must not contain symlinks",
+                    candidate.display()
+                )));
+            }
+            return Ok(canon_target);
+        }
+    }
+
+    Err(AppError::Forbidden(
+        "tools_script_path is outside permitted configuration roots".to_owned(),
+    ))
+}
+
+/// Validates and confines `tools_script_path` using [`default_allowed_tools_config`].
+///
+/// # Errors
+/// Returns [`AppError::InvalidInput`] or [`AppError::Forbidden`] if unsafe or outside allowed roots.
+pub fn confine_tools_script_path(raw_path: &str) -> Result<PathBuf, AppError> {
+    let (dirs, exact) = default_allowed_tools_config();
+    confine_tools_script_path_with(raw_path, &dirs, exact.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -704,5 +1196,178 @@ mod tests {
         assert!(validate_blocklist_host_ssrf("http://printer.local./feed.txt", false).is_err());
         assert!(validate_blocklist_host_ssrf("http://meta.internal./feed.txt", false).is_err());
         assert!(validate_blocklist_host_ssrf("https://rules.example.org/drop.txt", false).is_ok());
+    }
+
+    #[test]
+    fn docker_endpoint_allowlist_and_ssrf_guard() {
+        assert!(validate_docker_endpoint_with("unix:///var/run/docker.sock", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("unix:///run/docker.sock", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("unix:///tmp/evil.sock", None, false).is_err());
+        assert!(validate_docker_endpoint_with("http://127.0.0.1:2375", None, false).is_err());
+        assert!(validate_docker_endpoint_with("http://169.254.169.254:80", None, false).is_err());
+        assert!(validate_docker_endpoint_with("http://169.254.169.254:80", None, true).is_err());
+        assert!(validate_docker_endpoint_with("tcp://169.254.169.254:2375", None, true).is_err());
+        assert!(validate_docker_endpoint_with("tcp://[fe80::1]:2375", None, true).is_err());
+        assert!(validate_docker_endpoint_with("tcp://0.0.0.0:2375", None, true).is_err());
+        assert!(validate_docker_endpoint_with("tcp://0.0.0.1:2375", None, true).is_err());
+        assert!(validate_docker_endpoint_with("tcp://100.100.100.200:2375", None, true).is_err());
+        assert!(validate_docker_endpoint_with("tcp://[fd00:ec2::254]:2375", None, true).is_err());
+        assert!(validate_docker_endpoint_with("http://10.0.0.5:2375", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://dockersocprox:2375", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("tcp://socket-proxy:2375", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("tcp://socket_proxy:2375", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("TCP://dockersocprox:2375", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("tcp://DOCKERSOCPROX.:2375", None, false).is_ok());
+        assert!(validate_docker_endpoint_with("tcp://198.51.100.10:2375", None, false).is_err());
+        assert!(
+            validate_docker_endpoint_with(
+                "tcp://198.51.100.10:2375",
+                Some("tcp://198.51.100.10:2375"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(validate_docker_endpoint_with("tcp://10.0.0.5:2375", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://100.100.100.200:80", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://[fd00:ec2::254]:80", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://internal.service:5432", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://evil.local:2375", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://dockersocprox:8080", None, false).is_err());
+        assert!(
+            validate_docker_endpoint_with("tcp://dockersocprox:2375/v1.45", None, false).is_err()
+        );
+        assert!(
+            validate_docker_endpoint_with("http://docker.example.org:2375/extra", None, false)
+                .is_err()
+        );
+        assert!(validate_docker_endpoint_with("tcp://socket-proxy", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://localhost:2375", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://127.0.0.1:2375", None, false).is_err());
+        assert!(validate_docker_endpoint_with("tcp://127.0.0.1:2375", None, true).is_ok());
+        assert!(
+            validate_docker_endpoint_with("http://user:pass@docker.example.org:2375", None, false)
+                .is_err()
+        );
+        assert!(
+            validate_docker_endpoint_with("http://docker.example.org:2375?x=1", None, false)
+                .is_err()
+        );
+        assert!(
+            validate_docker_endpoint_with(
+                "http://socket_proxy:2375",
+                Some("http://socket_proxy:2375/"),
+                false
+            )
+            .is_ok()
+        );
+        assert!(validate_docker_endpoint_with("http://127.0.0.1:2375", None, true).is_ok());
+        assert!(
+            validate_docker_endpoint_with("http://docker.example.org:2375", None, false).is_ok()
+        );
+    }
+
+    #[test]
+    fn output_and_tools_paths_are_confined_and_block_symlinks() {
+        let root = tempfile::tempdir().unwrap();
+        let allowed = root.path().join("fw");
+        let outside = root.path().join("outside");
+        std::fs::create_dir_all(&allowed).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let escape_link = allowed.join("escape");
+        std::os::unix::fs::symlink(&outside, &escape_link).unwrap();
+
+        let sub = allowed.join("nested");
+        assert!(
+            confine_output_dir_with(sub.to_str().unwrap(), std::slice::from_ref(&allowed)).is_ok()
+        );
+        assert!(
+            confine_output_dir_with(outside.to_str().unwrap(), std::slice::from_ref(&allowed))
+                .is_err()
+        );
+        assert!(
+            confine_output_dir_with(
+                escape_link.join("x").to_str().unwrap(),
+                std::slice::from_ref(&allowed)
+            )
+            .is_err()
+        );
+        let dangling_link = allowed.join("dangling");
+        std::os::unix::fs::symlink(outside.join("missing"), &dangling_link).unwrap();
+        assert!(
+            confine_output_dir_with(
+                dangling_link.to_str().unwrap(),
+                std::slice::from_ref(&allowed)
+            )
+            .is_err()
+        );
+        assert!(
+            confine_output_dir_with(
+                dangling_link.join("sub").to_str().unwrap(),
+                std::slice::from_ref(&allowed)
+            )
+            .is_err()
+        );
+        let real_inner = allowed.join("real_inner");
+        std::fs::create_dir_all(&real_inner).unwrap();
+        let internal_link = allowed.join("internal_link");
+        std::os::unix::fs::symlink(&real_inner, &internal_link).unwrap();
+        assert!(
+            confine_output_dir_with(
+                internal_link.to_str().unwrap(),
+                std::slice::from_ref(&allowed)
+            )
+            .is_err()
+        );
+        assert!(confine_output_dir_with("relative/fw", std::slice::from_ref(&allowed)).is_err());
+
+        let exact_tool = outside.join("firewall.tools");
+        std::fs::write(&exact_tool, "# tools\n").unwrap();
+        assert!(
+            confine_tools_script_path_with(
+                exact_tool.to_str().unwrap(),
+                std::slice::from_ref(&allowed),
+                Some(&exact_tool)
+            )
+            .is_ok()
+        );
+        let tool_symlink = allowed.join("tools.link");
+        std::os::unix::fs::symlink(&exact_tool, &tool_symlink).unwrap();
+        assert!(
+            confine_tools_script_path_with(
+                tool_symlink.to_str().unwrap(),
+                std::slice::from_ref(&allowed),
+                Some(&exact_tool)
+            )
+            .is_err()
+        );
+        assert!(
+            confine_tools_script_path_with(
+                outside.join("other").to_str().unwrap(),
+                std::slice::from_ref(&allowed),
+                Some(&exact_tool)
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn restricted_ip_blocklists_cover_this_network_cgnat_and_aws_ipv6_imds() {
+        for raw in [
+            "0.0.0.1",
+            "0.1.2.3",
+            "::ffff:0.0.0.1",
+            "100.100.100.200",
+            "fd00:ec2::254",
+        ] {
+            let ip: IpAddr = raw.parse().unwrap();
+            assert!(
+                is_always_blocked_docker_ip(ip),
+                "{raw} must be blocked for Docker endpoints"
+            );
+            assert!(
+                is_non_public_ip(ip),
+                "{raw} must be classified as non-public"
+            );
+        }
     }
 }

@@ -1,6 +1,6 @@
 //! `firewall.rules.special` editor, `firewall.tools` helper parser, and 3-stage validation endpoints.
 
-use std::path::Path;
+use std::path::PathBuf;
 
 use axum::Extension;
 use axum::Json;
@@ -13,6 +13,7 @@ use crate::api::audit::record_audit;
 use crate::entities::{api_key, fw_settings, fw_special_rules};
 use crate::error::AppError;
 use crate::extract::StrictJson;
+use crate::input_validation::confine_tools_script_path;
 use crate::middleware::ClientIp;
 use crate::state::AppState;
 use crate::validator::{
@@ -60,16 +61,15 @@ pub struct SpecialRulesRequest {
     pub allow_warnings: bool,
 }
 
-async fn resolve_tools_path(state: &AppState) -> String {
-    fw_settings::Entity::find_by_id(1)
+async fn resolve_tools_path(state: &AppState) -> Result<PathBuf, AppError> {
+    let raw = fw_settings::Entity::find_by_id(1)
         .one(&state.db)
-        .await
-        .ok()
-        .flatten()
+        .await?
         .map_or_else(
             || "scripts_etc/firewall.tools".to_owned(),
             |s| s.tools_script_path,
-        )
+        );
+    confine_tools_script_path(&raw)
 }
 
 /// `GET /api/firewall/special-rules` — Return the current `firewall.rules.special` script,
@@ -82,18 +82,17 @@ pub async fn get_special_rules(
     Extension(caller): Extension<api_key::Model>,
 ) -> Result<Json<SpecialRulesResponse>, AppError> {
     ensure_can_manage_special_rules(&caller)?;
-    let tools_path_str = resolve_tools_path(&state).await;
-    let tools_path = Path::new(&tools_path_str);
+    let tools_path = resolve_tools_path(&state).await?;
 
     let row = fw_special_rules::Entity::find_by_id(1)
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
 
-    let validation = validate_special_rules(&row.script_content, tools_path);
-    let tools_functions = parse_tools_functions(tools_path);
+    let validation = validate_special_rules(&row.script_content, &tools_path);
+    let tools_functions = parse_tools_functions(&tools_path);
     let mut known_variables: Vec<String> =
-        collect_known_variables(tools_path).into_iter().collect();
+        collect_known_variables(&tools_path).into_iter().collect();
     known_variables.sort();
 
     Ok(Json(SpecialRulesResponse {
@@ -115,8 +114,8 @@ pub async fn list_tools_functions(
     Extension(caller): Extension<api_key::Model>,
 ) -> Result<Json<Vec<ToolFunctionDoc>>, AppError> {
     ensure_can_manage_special_rules(&caller)?;
-    let tools_path_str = resolve_tools_path(&state).await;
-    Ok(Json(parse_tools_functions(Path::new(&tools_path_str))))
+    let tools_path = resolve_tools_path(&state).await?;
+    Ok(Json(parse_tools_functions(&tools_path)))
 }
 
 /// `POST /api/firewall/special-rules/validate` — Run the 3-stage validation pipeline without saving.
@@ -130,8 +129,8 @@ pub async fn validate_special_rules_endpoint(
     StrictJson(payload): StrictJson<SpecialRulesRequest>,
 ) -> Result<Json<ValidationReport>, AppError> {
     ensure_can_manage_special_rules(&caller)?;
-    let tools_path_str = resolve_tools_path(&state).await;
-    let report = validate_special_rules(&payload.script_content, Path::new(&tools_path_str));
+    let tools_path = resolve_tools_path(&state).await?;
+    let report = validate_special_rules(&payload.script_content, &tools_path);
 
     record_audit(
         &state.db,
@@ -167,9 +166,8 @@ pub async fn update_special_rules(
 ) -> Result<Json<SpecialRulesResponse>, AppError> {
     ensure_can_manage_special_rules(&caller)?;
 
-    let tools_path_str = resolve_tools_path(&state).await;
-    let tools_path = Path::new(&tools_path_str);
-    let report = validate_special_rules(&payload.script_content, tools_path);
+    let tools_path = resolve_tools_path(&state).await?;
+    let report = validate_special_rules(&payload.script_content, &tools_path);
 
     let acceptable = report.bash_n_ok.is_passed()
         && report.variables_ok.is_passed()
@@ -225,9 +223,9 @@ pub async fn update_special_rules(
     )
     .await?;
 
-    let tools_functions = parse_tools_functions(tools_path);
+    let tools_functions = parse_tools_functions(&tools_path);
     let mut known_variables: Vec<String> =
-        collect_known_variables(tools_path).into_iter().collect();
+        collect_known_variables(&tools_path).into_iter().collect();
     known_variables.sort();
 
     Ok(Json(SpecialRulesResponse {

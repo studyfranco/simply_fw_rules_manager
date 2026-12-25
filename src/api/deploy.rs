@@ -1,4 +1,4 @@
-//! File preview, bootstrap import, atomic disk generation, and `simply_hook_executor` trigger endpoints.
+//! File preview, bootstrap import, in-place disk generation, and `simply_hook_executor` trigger endpoints.
 
 use axum::Extension;
 use axum::Json;
@@ -7,11 +7,11 @@ use sea_orm::EntityTrait;
 use serde::{Deserialize, Serialize};
 
 use crate::api::audit::record_audit;
-use crate::docker::discover_docker;
+use crate::docker::discover_docker_with;
 use crate::entities::{api_key, fw_settings};
 use crate::error::AppError;
 use crate::extract::StrictJson;
-use crate::generator::{GeneratedFilesBundle, build_files_bundle, write_bundle_to_disk};
+use crate::generator::{GeneratedFilesBundle, build_files_bundle, write_bundle_to_disk_in};
 use crate::hook_client::{HookTriggerResult, trigger_hook};
 use crate::importer::{ImportSummary, import_from_directory};
 use crate::input_validation::confine_import_dir;
@@ -76,7 +76,12 @@ async fn load_settings_and_bundle(
         .one(&state.db)
         .await?
         .ok_or(AppError::NotFound)?;
-    let snapshot = discover_docker(&state.http, &settings.docker_endpoint).await;
+    let snapshot = discover_docker_with(
+        &state.http,
+        &settings.docker_endpoint,
+        state.allow_private_docker,
+    )
+    .await;
     let bundle = build_files_bundle(&state.db, &snapshot).await?;
     Ok((settings, bundle))
 }
@@ -143,8 +148,8 @@ pub async fn import_example_files(
     Ok(Json(summary))
 }
 
-/// `POST /api/firewall/generate` — Atomically write `firewall.settings`, `firewall.rules.special`,
-/// and `firewall.get.list` to `output_dir` (filtering out stopped containers).
+/// `POST /api/firewall/generate` — Write `firewall.settings`, `firewall.rules.special`,
+/// and `firewall.get.list` in-place to `output_dir` (filtering out stopped containers).
 ///
 /// # Errors
 /// Returns [`AppError`] if the caller lacks permissions or writing to disk fails.
@@ -155,7 +160,7 @@ pub async fn generate_files_on_disk(
 ) -> Result<Json<GenerateDiskResponse>, AppError> {
     ensure_can_deploy(&caller)?;
     let (_, bundle) = load_settings_and_bundle(&state).await?;
-    let files_written = write_bundle_to_disk(&bundle)?;
+    let files_written = write_bundle_to_disk_in(&bundle, &state.allowed_output_roots)?;
 
     record_audit(
         &state.db,
@@ -221,7 +226,7 @@ pub async fn reload_firewall(
     Ok(Json(result))
 }
 
-/// `POST /api/firewall/generate-and-reload` — Atomically write all 3 files and immediately trigger
+/// `POST /api/firewall/generate-and-reload` — Write all 3 files in-place and immediately trigger
 /// the `simply_hook_executor` firewall reload hook.
 ///
 /// # Errors
@@ -233,7 +238,7 @@ pub async fn generate_and_reload(
 ) -> Result<Json<GenerateAndReloadResponse>, AppError> {
     ensure_can_deploy(&caller)?;
     let (settings, bundle) = load_settings_and_bundle(&state).await?;
-    let files_written = write_bundle_to_disk(&bundle)?;
+    let files_written = write_bundle_to_disk_in(&bundle, &state.allowed_output_roots)?;
 
     let hook_result = trigger_hook(
         &state.http,

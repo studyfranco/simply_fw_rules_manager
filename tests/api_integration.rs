@@ -397,7 +397,7 @@ async fn seed_and_test_blocklist_generation(
 
 #[tokio::test]
 async fn blocklist_live_test_and_atomic_generate_and_hook_reload_work() {
-    let (app, _state) = setup_test_env().await;
+    let (_base_app, state) = setup_test_env().await;
     let mock_server = MockServer::start().await;
 
     Mock::given(method("GET"))
@@ -420,6 +420,7 @@ async fn blocklist_live_test_and_atomic_generate_and_hook_reload_work() {
         .await;
 
     let tmp_dir = tempfile::tempdir().expect("tempdir");
+    let app = create_app(state.with_allowed_output_roots(vec![tmp_dir.path().to_path_buf()]));
     seed_and_test_blocklist_generation(&app, &mock_server, &tmp_dir).await;
 
     let req = signed_request(
@@ -1196,4 +1197,233 @@ async fn system_settings_reports_backend_effective_config_and_redacts_hook_url()
         fallback_body["output_dir"],
         simply_fw_rules_manager::api::system::default_output_dir()
     );
+}
+
+#[tokio::test]
+async fn lot_b_rejects_legacy_auth_headers_and_unconfined_paths() {
+    let (app, _state) = setup_test_env().await;
+    let ts = OffsetDateTime::now_utc().unix_timestamp().to_string();
+    let sig = compute_signature(TEST_MASTER_SECRET, "GET", "/api/settings", &ts, b"")
+        .expect("compute signature");
+
+    // 1. Legacy X-Signature without X-Signature-256 is rejected
+    let legacy_sig_req = Request::builder()
+        .method("GET")
+        .uri("/api/settings")
+        .header("X-API-Key", TEST_MASTER_KEY)
+        .header("X-Timestamp", &ts)
+        .header("X-Signature", &sig)
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            8080,
+        ))))
+        .body(Body::empty())
+        .expect("build request");
+    let (st, _) = response_json(app.clone().oneshot(legacy_sig_req).await.unwrap()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 2. Legacy Authorization: Bearer without X-API-Key is rejected
+    let legacy_bearer_req = Request::builder()
+        .method("GET")
+        .uri("/api/settings")
+        .header("Authorization", format!("Bearer {TEST_MASTER_KEY}"))
+        .header("X-Timestamp", &ts)
+        .header("X-Signature-256", &sig)
+        .extension(axum::extract::ConnectInfo(std::net::SocketAddr::from((
+            [127, 0, 0, 1],
+            8080,
+        ))))
+        .body(Body::empty())
+        .expect("build request");
+    let (st, _) = response_json(app.clone().oneshot(legacy_bearer_req).await.unwrap()).await;
+    assert_eq!(st, StatusCode::UNAUTHORIZED);
+
+    // 3. Unconfined output_dir and tools_script_path are forbidden
+    let (st, _) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "PUT",
+                "/api/firewall/settings",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&json!({ "output_dir": "/tmp/unconfined-fw-out" })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    let (st, _) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "PUT",
+                "/api/firewall/settings",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&json!({ "tools_script_path": "/etc/passwd" })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 4. Unlisted Unix socket docker_endpoint is rejected
+    let (st, _) = response_json(
+        app.oneshot(signed_request(
+            "PUT",
+            "/api/firewall/settings",
+            TEST_MASTER_KEY,
+            TEST_MASTER_SECRET,
+            Some(&json!({ "docker_endpoint": "unix:///tmp/untrusted.sock" })),
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn lot_b_enforces_preexisting_db_paths_and_tcp_ssrf() {
+    use sea_orm::EntityTrait;
+    use simply_fw_rules_manager::entities::fw_settings;
+
+    let (_default_app, mut state) = setup_test_env().await;
+    state.allow_private_docker = false;
+    let app = create_app(state.clone());
+
+    // 1. PUT /api/firewall/settings rejects SSRF/path tcp:// endpoints and accepts approved proxy
+    for bad_ep in [
+        "tcp://198.51.100.10:2375",
+        "tcp://100.100.100.200:80",
+        "tcp://dockersocprox:2375/badpath",
+    ] {
+        let (st, _) = response_json(
+            app.clone()
+                .oneshot(signed_request(
+                    "PUT",
+                    "/api/firewall/settings",
+                    TEST_MASTER_KEY,
+                    TEST_MASTER_SECRET,
+                    Some(&json!({ "docker_endpoint": bad_ep })),
+                ))
+                .await
+                .unwrap(),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "must reject {bad_ep}");
+    }
+
+    let (st, ok_body) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "PUT",
+                "/api/firewall/settings",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&json!({ "docker_endpoint": "tcp://dockersocprox:2375" })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(ok_body["docker_endpoint"], "tcp://dockersocprox:2375");
+
+    // 2. POST /api/firewall/generate refuses a pre-existing unconfined output_dir in DB
+    let existing = fw_settings::Entity::find_by_id(1)
+        .one(&state.db)
+        .await
+        .expect("query settings")
+        .expect("settings row");
+    let mut active: fw_settings::ActiveModel = existing.into();
+    active.output_dir = Set("/tmp/unconfined-preexisting-out".to_owned());
+    active.tools_script_path = Set("/etc/passwd".to_owned());
+    active.update(&state.db).await.expect("seed bad db paths");
+
+    let (st, _) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "POST",
+                "/api/firewall/generate",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                None,
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+
+    // 3. GET /api/firewall/special-rules refuses a pre-existing unconfined tools_script_path in DB
+    let (st, _) = response_json(
+        app.oneshot(signed_request(
+            "GET",
+            "/api/firewall/special-rules",
+            TEST_MASTER_KEY,
+            TEST_MASTER_SECRET,
+            None,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn lot_b_write_bundle_rejects_symlinks_and_resolve_blocks_imds() {
+    use simply_fw_rules_manager::generator::{GeneratedFilesBundle, write_bundle_to_disk_in};
+    use simply_fw_rules_manager::input_validation::resolve_safe_docker_addrs;
+
+    // 1. write_bundle_to_disk_in refuses existing symlink and dangling symlink (O_NOFOLLOW defense)
+    let out_dir = tempfile::tempdir().expect("out_dir");
+    let outside_dir = tempfile::tempdir().expect("outside_dir");
+    let existing_target = outside_dir.path().join("keep.txt");
+    std::fs::write(&existing_target, "original").expect("write target");
+    let dangling_target = outside_dir.path().join("never_created.txt");
+    let bundle = GeneratedFilesBundle {
+        output_dir: out_dir.path().display().to_string(),
+        firewall_settings: "# overwritten?\n".to_owned(),
+        firewall_rules_special: "# special\n".to_owned(),
+        firewall_get_list: "# list\n".to_owned(),
+        docker_filter_active: false,
+        active_docker_inter_rules: 0,
+        skipped_docker_inter_rules: 0,
+        active_zone_rules: 0,
+        skipped_zone_rules: 0,
+        active_blocklists: 0,
+    };
+
+    let settings_link = out_dir.path().join("firewall.settings");
+    std::os::unix::fs::symlink(&existing_target, &settings_link).expect("existing symlink");
+    assert!(write_bundle_to_disk_in(&bundle, &[out_dir.path().to_path_buf()]).is_err());
+    assert_eq!(
+        std::fs::read_to_string(&existing_target).expect("read target"),
+        "original"
+    );
+    std::fs::remove_file(&settings_link).expect("remove existing symlink");
+
+    std::os::unix::fs::symlink(&dangling_target, &settings_link).expect("dangling symlink");
+    assert!(write_bundle_to_disk_in(&bundle, &[out_dir.path().to_path_buf()]).is_err());
+    assert!(!dangling_target.exists());
+
+    // 2. resolve_safe_docker_addrs rejects 0.0.0.0/8, AWS IPv6 IMDS, and Alibaba metadata
+    for (url, is_tcp) in [
+        ("http://0.0.0.1:2375", false),
+        ("tcp://[fd00:ec2::254]:2375", true),
+        ("tcp://100.100.100.200:2375", true),
+    ] {
+        assert!(
+            resolve_safe_docker_addrs(url, is_tcp, false).await.is_err(),
+            "{url} must be rejected when allow_private=false"
+        );
+        assert!(
+            resolve_safe_docker_addrs(url, is_tcp, true).await.is_err(),
+            "{url} must be rejected when allow_private=true"
+        );
+    }
 }

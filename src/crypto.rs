@@ -10,7 +10,7 @@ use sha2::Sha256;
 pub const MAX_TIMESTAMP_SKEW_SECS: i64 = 300;
 
 /// Environment variable carrying the 64 hex character XChaCha20-Poly1305 key.
-/// Also accepts `SYNC_ENCRYPTION_KEY` or `VAULT_ENCRYPTION_KEY` for operator convenience.
+/// Also accepts `SYNC_ENCRYPTION_KEY` for operator convenience.
 pub const ENCRYPTION_KEY_ENV: &str = "FW_ENCRYPTION_KEY";
 
 const KEY_LEN: usize = 32;

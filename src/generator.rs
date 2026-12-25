@@ -1,9 +1,8 @@
-//! File generator and atomic disk deployer for `firewall.settings`, `firewall.rules.special`,
+//! File generator and in-place disk deployer for `firewall.settings`, `firewall.rules.special`,
 //! and `firewall.get.list`.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fmt::Write as _;
-use std::path::Path;
 
 use sea_orm::{ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder};
 use serde::Serialize;
@@ -16,7 +15,7 @@ use crate::error::AppError;
 use crate::input_validation::{
     validate_country_codes, validate_dnat_spec, validate_docker_inter_rule, validate_docker_name,
     validate_http_url, validate_interface_name, validate_interface_spec, validate_ip_or_cidr,
-    validate_safe_path, validate_zone_rule_value,
+    validate_zone_rule_value,
 };
 
 /// Rendered preview and filtering statistics for all 3 managed firewall files.
@@ -452,19 +451,35 @@ pub fn render_get_list(blocklists: &[fw_blocklist::Model]) -> Result<String, App
 }
 
 /// Writes `firewall.settings`, `firewall.rules.special`, and `firewall.get.list` directly to
-/// `bundle.output_dir` with mode `0700`. Direct truncation and writing is used to support
-/// Docker bind-mounted files without failing with `EBUSY` on filesystem rename.
+/// `bundle.output_dir` (confined to the default permitted output roots) with mode `0700`.
 ///
 /// # Errors
-/// Returns [`AppError`] if the target directory or files cannot be opened or written.
+/// Returns [`AppError`] if the target directory escapes allowed roots or files cannot be written.
 pub fn write_bundle_to_disk(bundle: &GeneratedFilesBundle) -> Result<Vec<String>, AppError> {
+    write_bundle_to_disk_in(
+        bundle,
+        &crate::input_validation::default_allowed_output_roots(),
+    )
+}
+
+/// Writes `firewall.settings`, `firewall.rules.special`, and `firewall.get.list` directly to
+/// `bundle.output_dir` confined strictly within `allowed_roots` with mode `0700`.
+/// Direct truncation and writing is used to support Docker bind-mounted files without failing
+/// with `EBUSY` on filesystem rename, while refusing symlink destinations.
+///
+/// # Errors
+/// Returns [`AppError`] if the target directory escapes `allowed_roots`, any target is a symlink,
+/// or files cannot be opened or written.
+pub fn write_bundle_to_disk_in(
+    bundle: &GeneratedFilesBundle,
+    allowed_roots: &[std::path::PathBuf],
+) -> Result<Vec<String>, AppError> {
     use std::fs::OpenOptions;
     use std::io::Write;
     use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 
-    let clean_output_dir = validate_safe_path("output_dir", &bundle.output_dir)?;
-    let dir = Path::new(&clean_output_dir);
-    std::fs::create_dir_all(dir).map_err(|e| {
+    let dir = crate::input_validation::confine_output_dir_with(&bundle.output_dir, allowed_roots)?;
+    std::fs::create_dir_all(&dir).map_err(|e| {
         AppError::InvalidInput(format!("Cannot create output_dir {}: {e}", dir.display()))
     })?;
 
@@ -477,15 +492,27 @@ pub fn write_bundle_to_disk(bundle: &GeneratedFilesBundle) -> Result<Vec<String>
     let mut written = Vec::new();
     for (filename, content) in files {
         let final_path = dir.join(filename);
-        let mut file = OpenOptions::new()
-            .write(true)
-            .create(true)
-            .truncate(true)
-            .mode(0o700)
-            .open(&final_path)
-            .map_err(|e| {
-                AppError::InvalidInput(format!("Failed opening {}: {e}", final_path.display()))
-            })?;
+        if let Ok(meta) = std::fs::symlink_metadata(&final_path) {
+            if meta.file_type().is_symlink() {
+                return Err(AppError::Forbidden(format!(
+                    "Refusing to overwrite symlink '{}'",
+                    final_path.display()
+                )));
+            }
+            if !meta.is_file() {
+                return Err(AppError::Forbidden(format!(
+                    "Refusing to overwrite non-regular file '{}'",
+                    final_path.display()
+                )));
+            }
+        }
+        let mut opts = OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o700);
+        #[cfg(unix)]
+        opts.custom_flags(libc::O_NOFOLLOW);
+        let mut file = opts.open(&final_path).map_err(|e| {
+            AppError::InvalidInput(format!("Failed opening {}: {e}", final_path.display()))
+        })?;
         file.write_all(content.as_bytes()).map_err(|e| {
             AppError::InvalidInput(format!("Failed writing {}: {e}", final_path.display()))
         })?;
@@ -567,7 +594,8 @@ mod tests {
             active_blocklists: 0,
         };
 
-        let written = write_bundle_to_disk(&bundle).expect("write bundle");
+        let written = write_bundle_to_disk_in(&bundle, &[temp_dir.path().to_path_buf()])
+            .expect("write bundle");
         assert_eq!(written.len(), 3);
         assert!(temp_dir.path().join("firewall.settings").exists());
         assert!(temp_dir.path().join("firewall.rules.special").exists());

@@ -126,7 +126,7 @@ Then the rendered firewall.settings includes only the running container rule and
 ```
 
 ### REQ-012 In-Place Firewall Bundle Generation on Disk
-Authorized callers (`can_deploy_and_reload`) shall invoke `POST /api/firewall/generate` to write `firewall.settings` (`0600`), `firewall.rules.special` (`0700`), and `firewall.get.list` (`0700`) directly into the configured `FW_OUTPUT_DIR` without breaking bind-mounted files.
+Authorized callers (`can_deploy_and_reload`) shall invoke `POST /api/firewall/generate` to write `firewall.settings` (`0700`), `firewall.rules.special` (`0700`), and `firewall.get.list` (`0700`) directly into the configured `FW_OUTPUT_DIR` without breaking bind-mounted files.
 ```gherkin
 Given a configured writable FW_OUTPUT_DIR
 When a caller with can_deploy_and_reload invokes POST /api/firewall/generate

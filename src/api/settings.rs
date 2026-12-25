@@ -14,15 +14,15 @@ use uuid::Uuid;
 
 use crate::api::audit::record_audit;
 use crate::crypto::SecretCipher;
-use crate::docker::{DockerDiscoverySnapshot, discover_docker};
+use crate::docker::{DockerDiscoverySnapshot, discover_docker_with};
 use crate::entities::{api_key, fw_docker_inter_rule, fw_settings, fw_zone_rule};
 use crate::error::AppError;
 use crate::extract::{StrictJson, StrictPath};
 use crate::input_validation::{
-    validate_country_codes, validate_dnat_spec, validate_docker_endpoint,
-    validate_docker_inter_rule, validate_docker_name, validate_hook_name, validate_http_url,
-    validate_interface_name, validate_interface_spec, validate_ip_or_cidr, validate_safe_path,
-    validate_zone_rule_value,
+    confine_output_dir_with, confine_tools_script_path, validate_country_codes, validate_dnat_spec,
+    validate_docker_endpoint_with, validate_docker_inter_rule, validate_docker_name,
+    validate_hook_name, validate_http_url, validate_interface_name, validate_interface_spec,
+    validate_ip_or_cidr, validate_zone_rule_value,
 };
 use crate::middleware::ClientIp;
 use crate::state::AppState;
@@ -69,7 +69,7 @@ async fn discover_docker_from_settings(
         .map_or("unix:///var/run/docker.sock", |s| {
             s.docker_endpoint.as_str()
         });
-    Ok(discover_docker(&state.http, endpoint).await)
+    Ok(discover_docker_with(&state.http, endpoint, state.allow_private_docker).await)
 }
 
 /// Serialized representation of global `firewall.settings` configuration.
@@ -399,21 +399,40 @@ fn apply_infra_settings(
             *slot = Set(validate_country_codes(field, &v)?);
         }
     }
-    set_if_nonempty(
-        &mut active.docker_endpoint,
-        payload.docker_endpoint,
-        validate_docker_endpoint,
-    )?;
+    let env_docker_endpoint = std::env::var("DOCKER_ENDPOINT").ok();
+    set_if_nonempty(&mut active.docker_endpoint, payload.docker_endpoint, |s| {
+        validate_docker_endpoint_with(
+            s,
+            env_docker_endpoint.as_deref(),
+            state.allow_private_docker,
+        )
+    })?;
     if let Some(v) = payload.output_dir {
         active.output_dir = Set(match trim_nonempty(Some(v)) {
-            Some(trimmed) => validate_safe_path("output_dir", &trimmed)?,
+            Some(trimmed) => {
+                let confined = confine_output_dir_with(&trimmed, &state.allowed_output_roots)?;
+                confined
+                    .to_str()
+                    .ok_or_else(|| {
+                        AppError::InvalidInput("output_dir must be valid UTF-8".to_owned())
+                    })?
+                    .to_owned()
+            }
             None => crate::api::system::default_output_dir(),
         });
     }
     set_if_nonempty(
         &mut active.tools_script_path,
         payload.tools_script_path,
-        |s| validate_safe_path("tools_script_path", s),
+        |s| {
+            let confined = confine_tools_script_path(s)?;
+            confined
+                .to_str()
+                .ok_or_else(|| {
+                    AppError::InvalidInput("tools_script_path must be valid UTF-8".to_owned())
+                })
+                .map(str::to_owned)
+        },
     )?;
     if let Some(v) = payload.hook_executor_url {
         active.hook_executor_url = Set(match trim_nonempty(Some(v)) {

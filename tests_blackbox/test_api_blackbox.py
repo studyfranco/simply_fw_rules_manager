@@ -431,7 +431,7 @@ class ApiBlackboxTests(unittest.TestCase):
     def test_system_settings_backend_effective_config_and_redaction(self) -> None:
         master: CanonicalClient = CTX["daemon"].client()
         initial = master.json("GET", "/api/firewall/settings", expected_status=200)
-        custom_out = Path(CTX["daemon"].workdir) / "custom_fw_out"
+        custom_out = Path(CTX["daemon"].output_dir) / "custom_fw_out"
         custom_out.mkdir(parents=True, exist_ok=True)
 
         scoped = master.json(

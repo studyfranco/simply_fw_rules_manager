@@ -52,18 +52,9 @@ fn validate_timestamp(headers: &axum::http::HeaderMap) -> Result<String, AppErro
 }
 
 fn extract_api_key(headers: &axum::http::HeaderMap) -> Option<&str> {
-    if let Some(k) = headers
+    headers
         .get("X-API-Key")
         .and_then(|h| h.to_str().ok())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-    {
-        return Some(k);
-    }
-    headers
-        .get(axum::http::header::AUTHORIZATION)
-        .and_then(|h| h.to_str().ok())
-        .and_then(|s| s.trim().strip_prefix("Bearer "))
         .map(str::trim)
         .filter(|s| !s.is_empty())
 }
@@ -94,7 +85,6 @@ pub async fn auth_middleware(
     let provided_signature = req
         .headers()
         .get("X-Signature-256")
-        .or_else(|| req.headers().get("X-Signature"))
         .and_then(|h| h.to_str().ok())
         .map(str::to_owned)
         .ok_or_else(|| AppError::Unauthorized("Missing X-Signature-256 header".to_owned()))?;

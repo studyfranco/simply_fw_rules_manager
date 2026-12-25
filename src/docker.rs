@@ -137,21 +137,53 @@ struct RawIpamConfig {
     subnet: Option<String>,
 }
 
+use crate::input_validation::{
+    allow_private_docker_endpoint, is_docker_endpoint_env_trusted, resolve_safe_docker_addrs,
+    validate_docker_endpoint_with,
+};
+
 /// Queries the configured Docker endpoint (`unix://...` or `http://...` / `tcp://...`)
-/// for all containers (`?all=1`) and networks.
+/// for all containers (`?all=1`) and networks, applying default env-based trust rules.
 pub async fn discover_docker(http: &Client, endpoint: &str) -> DockerDiscoverySnapshot {
+    discover_docker_with(http, endpoint, allow_private_docker_endpoint()).await
+}
+
+/// Queries the configured Docker endpoint (`unix://...` or `http://...` / `tcp://...`)
+/// for all containers (`?all=1`) and networks with an explicit `allow_private` setting.
+pub async fn discover_docker_with(
+    http: &Client,
+    endpoint: &str,
+    allow_private: bool,
+) -> DockerDiscoverySnapshot {
     let endpoint = endpoint.trim();
-    let result = if let Some(sock_path) = endpoint
-        .strip_prefix("unix://")
-        .or_else(|| endpoint.starts_with('/').then_some(endpoint))
-    {
-        fetch_via_unix_socket(Path::new(sock_path)).await
-    } else {
-        let base = endpoint
-            .strip_prefix("tcp://")
-            .map_or_else(|| endpoint.to_owned(), |rest| format!("http://{rest}"));
-        fetch_via_http(http, base.trim_end_matches('/')).await
-    };
+    let env_endpoint = std::env::var("DOCKER_ENDPOINT").ok();
+    let result =
+        match validate_docker_endpoint_with(endpoint, env_endpoint.as_deref(), allow_private) {
+            Err(err) => Err(err.to_string()),
+            Ok(validated) => {
+                if let Some(sock_path) = validated
+                    .strip_prefix("unix://")
+                    .or_else(|| validated.starts_with('/').then_some(validated.as_str()))
+                {
+                    fetch_via_unix_socket(Path::new(sock_path)).await
+                } else {
+                    let (is_tcp, base) = match validated.get(..6).zip(validated.get(6..)) {
+                        Some((prefix, rest)) if prefix.eq_ignore_ascii_case("tcp://") => {
+                            (true, format!("http://{rest}"))
+                        }
+                        _ => (false, validated.clone()),
+                    };
+                    let trusted_env = is_docker_endpoint_env_trusted(&validated);
+                    fetch_via_http(
+                        http,
+                        base.trim_end_matches('/'),
+                        is_tcp,
+                        allow_private || trusted_env,
+                    )
+                    .await
+                }
+            }
+        };
 
     match result {
         Ok((containers, networks)) => DockerDiscoverySnapshot {
@@ -171,40 +203,73 @@ pub async fn discover_docker(http: &Client, endpoint: &str) -> DockerDiscoverySn
     }
 }
 
+async fn read_bounded_http_body(
+    mut resp: reqwest::Response,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    if !resp.status().is_success() {
+        return Err(format!("Docker HTTP {label} returned {}", resp.status()));
+    }
+    if resp
+        .content_length()
+        .is_some_and(|len| len > MAX_DOCKER_SOCKET_BYTES_U64)
+    {
+        return Err(format!(
+            "Docker HTTP {label} response exceeded {MAX_DOCKER_SOCKET_BYTES} byte limit"
+        ));
+    }
+    let mut buf = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .map_err(|e| format!("Failed reading Docker {label} body: {e}"))?
+    {
+        if buf.len().saturating_add(chunk.len()) > MAX_DOCKER_SOCKET_BYTES {
+            return Err(format!(
+                "Docker HTTP {label} response exceeded {MAX_DOCKER_SOCKET_BYTES} byte limit"
+            ));
+        }
+        buf.extend_from_slice(&chunk);
+    }
+    Ok(buf)
+}
+
 async fn fetch_via_http(
     http: &Client,
     base_url: &str,
+    is_tcp: bool,
+    allow_private: bool,
 ) -> Result<(Vec<DiscoveredContainer>, Vec<DiscoveredNetwork>), String> {
+    let client = match resolve_safe_docker_addrs(base_url, is_tcp, allow_private).await {
+        Ok(Some((host, addrs))) => Client::builder()
+            .connect_timeout(Duration::from_secs(5))
+            .timeout(Duration::from_secs(10))
+            .redirect(reqwest::redirect::Policy::none())
+            .resolve_to_addrs(&host, &addrs)
+            .build()
+            .map_err(|e| format!("Failed constructing pinned Docker HTTP client: {e}"))?,
+        Ok(None) => http.clone(),
+        Err(err) => return Err(err.to_string()),
+    };
+
     let containers_url = format!("{base_url}/containers/json?all=1");
     let networks_url = format!("{base_url}/networks");
 
-    let c_resp = http
+    let c_resp = client
         .get(&containers_url)
         .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("Docker HTTP request failed: {e}"))?;
-    if !c_resp.status().is_success() {
-        return Err(format!(
-            "Docker HTTP containers returned {}",
-            c_resp.status()
-        ));
-    }
-    let c_bytes = c_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Docker containers body: {e}"))?;
+    let c_bytes = read_bounded_http_body(c_resp, "containers").await?;
 
-    let n_resp = http
+    let n_resp = client
         .get(&networks_url)
         .timeout(Duration::from_secs(5))
         .send()
         .await
         .map_err(|e| format!("Docker HTTP networks request failed: {e}"))?;
-    let n_bytes = n_resp
-        .bytes()
-        .await
-        .map_err(|e| format!("Failed reading Docker networks body: {e}"))?;
+    let n_bytes = read_bounded_http_body(n_resp, "networks").await?;
 
     parse_docker_payloads(&c_bytes, &n_bytes)
 }
@@ -326,4 +391,92 @@ fn parse_docker_payloads(
     networks.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok((containers, networks))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wiremock::matchers::{method, path};
+    use wiremock::{Mock, MockServer, ResponseTemplate};
+
+    #[tokio::test]
+    async fn fetch_via_http_rejects_oversized_and_error_responses() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let resp = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    MAX_DOCKER_SOCKET_BYTES + 1
+                );
+                let _ = stream.write_all(resp.as_bytes()).await;
+            }
+        });
+
+        let http = Client::new();
+        let err = fetch_via_http(&http, &format!("http://{addr}"), false, true)
+            .await
+            .expect_err("oversized body must fail");
+        let _ = server_task.await;
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+
+        let err_server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .and(path("/containers/json"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("[]"))
+            .mount(&err_server)
+            .await;
+        Mock::given(method("GET"))
+            .and(path("/networks"))
+            .respond_with(ResponseTemplate::new(500).set_body_string("boom"))
+            .mount(&err_server)
+            .await;
+        let err = fetch_via_http(&http, &err_server.uri(), false, true)
+            .await
+            .expect_err("non-2xx networks must fail");
+        assert!(err.contains("500"), "unexpected error: {err}");
+    }
+
+    #[tokio::test]
+    async fn fetch_via_http_rejects_oversized_streamed_body() {
+        use tokio::net::TcpListener;
+
+        let listener = TcpListener::bind("127.0.0.1:0").await.expect("bind");
+        let addr = listener.local_addr().expect("local_addr");
+        let server_task = tokio::spawn(async move {
+            if let Ok((mut stream, _)) = listener.accept().await {
+                let mut req_buf = [0_u8; 512];
+                let _ = stream.read(&mut req_buf).await;
+                let headers =
+                    "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n";
+                if stream.write_all(headers.as_bytes()).await.is_err() {
+                    return;
+                }
+                let chunk = vec![b'a'; 64 * 1024];
+                let chunk_header = format!("{:x}\r\n", chunk.len());
+                let mut sent = 0_usize;
+                while sent <= MAX_DOCKER_SOCKET_BYTES {
+                    if stream.write_all(chunk_header.as_bytes()).await.is_err()
+                        || stream.write_all(&chunk).await.is_err()
+                        || stream.write_all(b"\r\n").await.is_err()
+                    {
+                        return;
+                    }
+                    sent = sent.saturating_add(chunk.len());
+                }
+                let _ = stream.write_all(b"0\r\n\r\n").await;
+            }
+        });
+
+        let http = Client::new();
+        let err = fetch_via_http(&http, &format!("http://{addr}"), false, true)
+            .await
+            .expect_err("oversized chunked streamed body must fail");
+        let _ = server_task.await;
+        assert!(err.contains("byte limit"), "unexpected error: {err}");
+    }
 }

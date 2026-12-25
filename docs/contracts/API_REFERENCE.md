@@ -7,7 +7,7 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 ## 1. Health Probes (Unauthenticated)
 - `GET /health` -> `200 OK` (`{"status": "ok"}`)
 - `GET /healthz` -> `200 OK` (`{"status": "ok"}`)
-- `GET /readyz` -> `200 OK` (`{"status": "ready"}`) after running `SELECT 1` against the database
+- `GET /ready` (and `GET /readyz`) -> `200 OK` (`{"status": "ready"}`) after running `SELECT 1` against the database
 
 ---
 
@@ -25,7 +25,7 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 ---
 
 ## 4. Firewall Settings & Zones (`/api/firewall/settings`, `/api/firewall/zones`, `/api/firewall/docker-rules`)
-- `GET /api/firewall/settings` — Retrieve global network interfaces, Docker network lists, trusted IPs (`IPAutor`), GeoIP country lists, Docker daemon endpoint, target output directory, and `simply_hook_executor` configuration.
+- `GET /api/firewall/settings` — Retrieve global network interfaces, Docker network lists, trusted IPs (`IPAutor`), GeoIP country lists, Docker daemon endpoint, target output directory (confined within `FW_OUTPUT_DIR` / configured allowed roots), and `simply_hook_executor` configuration.
 - `PUT /api/firewall/settings` — Update global settings.
 - `GET /api/firewall/zones` — List all zone rules (`ip_autor`, `internal`, `local`, `open`, `ww`), enriched with live Docker container status (`running` / `stopped` / `missing`).
 - `POST /api/firewall/zones` — Create a zone rule (`OpenPortsTCP/UDP`, `RedirectPortTCP/UDP`, `DnatPortTCP/UDP`, `DockerTCP/UDP`).
@@ -39,7 +39,7 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 ---
 
 ## 5. Docker Discovery (`/api/docker`)
-- `GET /api/docker/discovery` — Inspect the configured Docker daemon (`unix:///var/run/docker.sock` or `http://...:2375`) and return all containers (name, state `running`/`exited`, attached networks, IPv4/IPv6 addresses, exposed ports) and Docker networks (name, driver, bridge interface, subnets).
+- `GET /api/docker/discovery` — Inspect the configured Docker daemon (`unix:///var/run/docker.sock`, `http://...:2375`, or `tcp://dockersocprox:2375`) and return all containers (name, state `running`/`exited`, attached networks, IPv4/IPv6 addresses, exposed ports) and Docker networks (name, driver, bridge interface, subnets).
 
 ---
 
@@ -62,9 +62,9 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 ## 8. Bootstrap Import, File Generation & Hook Execution (`/api/firewall/deploy`)
 - `POST /api/firewall/import` — Import/re-import configuration from `/example/MainServ/etc_firewall/` (or custom directory), automatically refactoring `.rules.special` and `.get.list`.
 - `GET /api/firewall/preview` — Render a live preview of all 3 generated files (`firewall.settings`, `firewall.rules.special`, `firewall.get.list`) along with active/skipped container rule counts.
-- `POST /api/firewall/generate` — Atomically write `firewall.settings`, `firewall.rules.special`, and `firewall.get.list` (`0700`) to the configured `output_dir` (filtering out stopped containers in `firewall.settings`).
+- `POST /api/firewall/generate` — Write `firewall.settings`, `firewall.rules.special`, and `firewall.get.list` (`0700`) in-place (preserving bind-mounted files) inside the confined `output_dir` / `FW_OUTPUT_DIR` (filtering out stopped containers in `firewall.settings`).
 - `POST /api/firewall/reload` — Trigger the configured `simply_hook_executor` reload hook via signed `CANONICAL_V1` request.
-- `POST /api/firewall/generate-and-reload` — Atomically generate the 3 files and immediately trigger `simply_hook_executor` reload.
+- `POST /api/firewall/generate-and-reload` — Write the 3 files in-place (`0700`) and immediately trigger `simply_hook_executor` reload.
 - `POST /api/firewall/update-containers` — Trigger the configured `simply_hook_executor` container update hook.
 
 ---

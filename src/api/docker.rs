@@ -5,7 +5,7 @@ use axum::Json;
 use axum::extract::State;
 use sea_orm::EntityTrait;
 
-use crate::docker::{DockerDiscoverySnapshot, discover_docker};
+use crate::docker::{DockerDiscoverySnapshot, discover_docker_with};
 use crate::entities::{api_key, fw_settings};
 use crate::error::AppError;
 use crate::state::AppState;
@@ -34,6 +34,6 @@ pub async fn get_docker_discovery(
         .map_or("unix:///var/run/docker.sock", |s| {
             s.docker_endpoint.as_str()
         });
-    let snapshot = discover_docker(&state.http, endpoint).await;
+    let snapshot = discover_docker_with(&state.http, endpoint, state.allow_private_docker).await;
     Ok(Json(snapshot))
 }
