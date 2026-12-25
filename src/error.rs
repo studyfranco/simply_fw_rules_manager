@@ -45,16 +45,47 @@ pub enum AppError {
     Internal,
 }
 
+fn is_transient_db_error(err: &sea_orm::DbErr) -> bool {
+    use sea_orm::{
+        DbErr, RuntimeErr, SqlxError, SqlxMySqlError, SqlxPostgresError, SqlxSqliteError,
+    };
+
+    if matches!(err, DbErr::ConnectionAcquire(_)) {
+        return true;
+    }
+    let (DbErr::Conn(runtime) | DbErr::Exec(runtime) | DbErr::Query(runtime)) = err else {
+        return false;
+    };
+    let RuntimeErr::SqlxError(err) = runtime else {
+        return false;
+    };
+    match err.as_ref() {
+        SqlxError::PoolTimedOut | SqlxError::PoolClosed => true,
+        SqlxError::Database(database) => {
+            if let Some(mysql) = database.try_downcast_ref::<SqlxMySqlError>() {
+                return is_mysql_contention(mysql.number());
+            }
+            if let Some(postgres) = database.try_downcast_ref::<SqlxPostgresError>() {
+                return matches!(postgres.code(), "55P03" | "40001" | "40P01");
+            }
+            database.try_downcast_ref::<SqlxSqliteError>().is_some()
+                && database.code().is_some_and(|code| {
+                    code.parse::<u32>().is_ok_and(|n| matches!(n & 0xff, 5 | 6))
+                })
+        }
+        _ => false,
+    }
+}
+
+fn is_mysql_contention(number: u16) -> bool {
+    matches!(number, 1205 | 1213 | 3572) // Lock wait timeout, deadlock, NOWAIT conflict.
+}
+
 impl IntoResponse for AppError {
     fn into_response(self) -> Response {
         let (status, body) = match self {
             Self::DbError(err) => {
-                let msg = err.to_string().to_ascii_lowercase();
-                if msg.contains("database is locked")
-                    || msg.contains("database is busy")
-                    || msg.contains("sqlite_busy")
-                    || msg.contains("pool timed out")
-                {
+                if is_transient_db_error(&err) {
                     tracing::warn!("transient database contention: {err}");
                     (
                         StatusCode::SERVICE_UNAVAILABLE,
@@ -95,5 +126,42 @@ impl From<crate::crypto::CryptoError> for AppError {
     fn from(err: crate::crypto::CryptoError) -> Self {
         tracing::error!("crypto error: {err}");
         Self::Internal
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{AppError, is_mysql_contention};
+    use axum::{http::StatusCode, response::IntoResponse};
+    use sea_orm::{ConnAcquireErr, DbErr, RuntimeErr, SqlxError};
+    use std::sync::Arc;
+
+    #[test]
+    fn only_typed_contention_errors_return_service_unavailable() {
+        for err in [
+            DbErr::ConnectionAcquire(ConnAcquireErr::Timeout),
+            DbErr::Query(RuntimeErr::SqlxError(Arc::new(SqlxError::PoolTimedOut))),
+            DbErr::Exec(RuntimeErr::SqlxError(Arc::new(SqlxError::PoolClosed))),
+        ] {
+            assert_eq!(
+                AppError::DbError(err).into_response().status(),
+                StatusCode::SERVICE_UNAVAILABLE
+            );
+        }
+        let unrelated = DbErr::Custom("database is locked".to_owned());
+        assert_eq!(
+            AppError::DbError(unrelated).into_response().status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
+    }
+
+    #[test]
+    fn mysql_uses_native_contention_numbers() {
+        for code in [1205, 1213, 3572] {
+            assert!(is_mysql_contention(code));
+        }
+        for code in [5, 261, 1062, 1452] {
+            assert!(!is_mysql_contention(code));
+        }
     }
 }

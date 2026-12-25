@@ -1,21 +1,21 @@
 //! Master API key identity pinning and bootstrap seeding.
 
-use std::fmt::Write as FmtWrite;
 use std::io::Write as IoWrite;
 use std::sync::OnceLock;
 
-use sea_orm::{ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, Set};
+use sea_orm::{
+    ActiveModelTrait, ColumnTrait, DatabaseConnection, EntityTrait, QueryFilter, QuerySelect, Set,
+};
 use sha2::{Digest, Sha256};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::crypto::{SecretCipher, generate_signing_secret};
+use crate::crypto::SecretCipher;
 use crate::entities::api_key;
 use crate::entities::prelude::ApiKey;
 
 const MASTER_MARKER_INDEX: &str = "idx_api_keys_master_marker";
 const API_KEYS_TABLE: &str = "api_keys";
-const BANNER_WIDTH: usize = 82;
 
 fn validate_hex_64(env_name: &str, raw: &str) -> Result<String, sea_orm::DbErr> {
     let trimmed = raw.trim();
@@ -66,15 +66,18 @@ impl MasterPin {
         if let Some(pinned) = self.cell.get() {
             return Ok(*pinned);
         }
-        let masters: Vec<api_key::Model> = ApiKey::find()
+        let masters: Vec<Uuid> = ApiKey::find()
             .filter(api_key::Column::IsMaster.eq(true))
+            .select_only()
+            .column(api_key::Column::Id)
+            .into_tuple()
             .all(db)
             .await?;
-        let first = match masters.as_slice() {
+        let first_id = match masters.as_slice() {
             [] => return Err(sea_orm::DbErr::Custom("no Master key exists".to_owned())),
-            [sole] => sole,
+            [sole] => *sole,
             many => {
-                let ids: Vec<String> = many.iter().map(|m| m.id.to_string()).collect();
+                let ids: Vec<String> = many.iter().map(ToString::to_string).collect();
                 return Err(sea_orm::DbErr::Custom(format!(
                     "multiple Master keys exist ({}); refusing to boot",
                     ids.join(", ")
@@ -86,8 +89,8 @@ impl MasterPin {
                 "unique index '{MASTER_MARKER_INDEX}' is missing from '{API_KEYS_TABLE}'; re-run migrations"
             )));
         }
-        let _ = self.cell.set(first.id);
-        Ok(first.id)
+        let _ = self.cell.set(first_id);
+        Ok(first_id)
     }
 
     /// Verifies that a key claiming `is_master = true` matches the pinned Master identity.
@@ -114,40 +117,46 @@ impl Default for MasterPin {
 fn resolve_master_credential(
     initial_env: &str,
     legacy_env: &str,
-) -> Result<(String, bool), sea_orm::DbErr> {
+) -> Result<String, sea_orm::DbErr> {
     if let Some(val) = crate::config::get_secret_or_env(initial_env)
         .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
     {
-        return Ok((validate_hex_64(initial_env, &val)?, false));
+        return validate_hex_64(initial_env, &val);
     }
     if let Some(val) = crate::config::get_secret_or_env(legacy_env)
         .map_err(|e| sea_orm::DbErr::Custom(e.to_string()))?
     {
-        return Ok((validate_hex_64(legacy_env, &val)?, false));
+        return validate_hex_64(legacy_env, &val);
     }
-    Ok((generate_signing_secret(), true))
+    Err(sea_orm::DbErr::Custom(format!(
+        "no Master key exists in database and neither {initial_env} nor {legacy_env} is configured (refusing to generate unrecoverable credentials)"
+    )))
 }
 
 /// Ensures a Master API key exists in `api_keys` (creating one from `INITIAL_MASTER_KEY` /
-/// `INITIAL_MASTER_SIGNING_SECRET` or generating fresh 64-hex credentials at first boot).
+/// `INITIAL_MASTER_SIGNING_SECRET` or `MASTER_API_KEY` / `MASTER_SIGNING_SECRET` at first boot).
 ///
 /// # Errors
-/// Returns [`sea_orm::DbErr`] if bootstrap environment secrets are malformed or persistence fails.
+/// Returns [`sea_orm::DbErr`] if bootstrap environment secrets are missing/malformed or
+/// persistence fails.
 pub async fn ensure_master_key(
     db: &DatabaseConnection,
     cipher: &SecretCipher,
 ) -> Result<Uuid, sea_orm::DbErr> {
-    if let Some(existing) = ApiKey::find()
+    if let Some(existing_id) = ApiKey::find()
         .filter(api_key::Column::IsMaster.eq(true))
+        .select_only()
+        .column(api_key::Column::Id)
+        .into_tuple::<Uuid>()
         .one(db)
         .await?
     {
-        return Ok(existing.id);
+        return Ok(existing_id);
     }
 
-    let (raw_key, key_generated) =
+    let raw_key =
         resolve_master_credential(crate::config::INITIAL_MASTER_KEY_ENV, "MASTER_API_KEY")?;
-    let (raw_secret, secret_generated) = resolve_master_credential(
+    let raw_secret = resolve_master_credential(
         crate::config::INITIAL_MASTER_SIGNING_SECRET_ENV,
         "MASTER_SIGNING_SECRET",
     )?;
@@ -181,42 +190,11 @@ pub async fn ensure_master_key(
     };
     model.insert(db).await?;
 
-    if key_generated || secret_generated {
-        let border = "═".repeat(BANNER_WIDTH);
-        let bound_ip = "ALL (Unrestricted)";
-        let display_key = if key_generated {
-            raw_key
-        } else {
-            format!("{prefix}... [operator-supplied]")
-        };
-        let display_secret = if secret_generated {
-            raw_secret
-        } else {
-            "[operator-supplied]".to_owned()
-        };
-        let rows = [
-            format!("X-API-Key      : {display_key}"),
-            format!("Signing secret : {display_secret}"),
-            format!("Bound IPs      : {bound_ip}"),
-            String::new(),
-            "Both values are needed to sign requests (X-Timestamp + X-Signature-256).".to_owned(),
-            "They will NOT be shown again — store them securely!".to_owned(),
-        ];
-        let mut body = String::new();
-        for row in rows {
-            let _ = writeln!(body, "║ {row:<BANNER_WIDTH$} ║");
-        }
-
-        tracing::info!(
-            "\n╔{border}╗\n║ {:<BANNER_WIDTH$} ║\n╠{border}╣\n{body}╚{border}╝",
-            "BOOTSTRAP: Master API Key Generated"
-        );
-    } else {
-        tracing::info!(
-            prefix = %prefix,
-            "BOOTSTRAP: Master API Key seeded from operator-supplied credentials"
-        );
-    }
+    tracing::info!(
+        key_id = %id,
+        prefix = %prefix,
+        "BOOTSTRAP: Master API Key seeded from operator-supplied credentials"
+    );
 
     let _ = std::io::stdout().flush();
     let _ = std::io::stderr().flush();

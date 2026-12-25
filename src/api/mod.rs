@@ -21,7 +21,7 @@ use crate::state::AppState;
 
 /// `GET /health` and `GET /healthz` — Liveness probe.
 pub async fn health_check() -> Json<Value> {
-    Json(json!({ "status": "ok" }))
+    Json(json!({ "status": "ok", "service": env!("CARGO_PKG_NAME") }))
 }
 
 /// `GET /ready` and `GET /readyz` — Readiness probe verifying database connectivity and Master pin.

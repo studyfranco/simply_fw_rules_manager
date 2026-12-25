@@ -307,6 +307,24 @@ pub fn normalize_ip(ip: IpAddr) -> IpAddr {
     ip.to_canonical()
 }
 
+fn normalize_ipnet(net: IpNet) -> IpNet {
+    match normalize_ip(net.addr()) {
+        IpAddr::V4(v4) => {
+            if let IpNet::V6(v6net) = net {
+                if v6net.prefix_len() < 96 {
+                    return net.trunc();
+                }
+                let prefix = v6net.prefix_len() - 96;
+                if let Ok(v4net) = ipnet::Ipv4Net::new(v4, prefix.min(32)) {
+                    return IpNet::V4(v4net.trunc());
+                }
+            }
+            net.trunc()
+        }
+        IpAddr::V6(_) => net.trunc(),
+    }
+}
+
 /// A single parsed `TRUSTED_PROXIES` entry.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum ProxyMatcher {
@@ -420,9 +438,7 @@ impl TrustedProxies {
         let mut invalid = Vec::new();
         for token in raw.split(',').map(str::trim).filter(|s| !s.is_empty()) {
             if let Ok(net) = token.parse::<IpNet>() {
-                let normalized =
-                    IpNet::new(normalize_ip(net.addr()), net.prefix_len()).unwrap_or(net);
-                matchers.push(ProxyMatcher::Network(normalized));
+                matchers.push(ProxyMatcher::Network(normalize_ipnet(net)));
             } else if let Ok(ip) = token.parse::<IpAddr>() {
                 matchers.push(ProxyMatcher::Network(IpNet::from(normalize_ip(ip))));
             } else if is_valid_proxy_hostname(token) {
@@ -601,17 +617,25 @@ mod tests {
 
     #[test]
     fn trusted_proxies_parse_list_cidrs_and_bare_ips() {
-        let trusted =
-            TrustedProxies::parse_list(" 10.0.0.0/8, 192.168.1.1 ,, 2001:db8::/64 , traefik ")
-                .unwrap();
+        let trusted = TrustedProxies::parse_list(
+            " 10.0.0.0/8, 192.168.1.1 ,, 2001:db8::/64 , ::ffff:192.0.2.0/120 , traefik ",
+        )
+        .unwrap();
         let nets = trusted.networks();
-        assert_eq!(nets.len(), 3);
+        assert_eq!(nets.len(), 4);
         assert_eq!(nets[0], "10.0.0.0/8".parse::<IpNet>().unwrap());
         assert_eq!(nets[1], "192.168.1.1/32".parse::<IpNet>().unwrap());
         assert_eq!(nets[2], "2001:db8::/64".parse::<IpNet>().unwrap());
+        assert_eq!(nets[3], "192.0.2.0/24".parse::<IpNet>().unwrap());
         assert_eq!(
             trusted.matchers_display(),
-            vec!["10.0.0.0/8", "192.168.1.1/32", "2001:db8::/64", "traefik"]
+            vec![
+                "10.0.0.0/8",
+                "192.168.1.1/32",
+                "2001:db8::/64",
+                "192.0.2.0/24",
+                "traefik"
+            ]
         );
 
         assert!(TrustedProxies::parse_list("10.0.0.0/99").is_err());
@@ -834,5 +858,14 @@ mod tests {
                 .expect_err("symlink at default secret path must fail closed via O_NOFOLLOW");
             assert!(!err.to_string().contains("target_secret"));
         }
+    }
+
+    #[test]
+    fn normalize_ipnet_does_not_collapse_short_v6_prefix_to_v4_any() {
+        let short_v6: IpNet = "::ffff:0.0.0.0/64".parse().unwrap();
+        assert_eq!(normalize_ipnet(short_v6), short_v6.trunc());
+
+        let mapped_v6: IpNet = "::ffff:192.0.2.0/120".parse().unwrap();
+        assert_eq!(normalize_ipnet(mapped_v6), "192.0.2.0/24".parse().unwrap());
     }
 }

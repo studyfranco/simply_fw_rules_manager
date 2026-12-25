@@ -878,16 +878,13 @@ pub fn confine_import_dir(raw_dir: &str) -> Result<PathBuf, AppError> {
 }
 
 fn parse_env_dir_list(var_name: &str) -> Vec<PathBuf> {
-    std::env::var(var_name)
-        .ok()
-        .map(|raw| {
-            raw.split(',')
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(PathBuf::from)
-                .collect()
-        })
-        .unwrap_or_default()
+    std::env::var(var_name).ok().map_or_default(|raw| {
+        raw.split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .collect()
+    })
 }
 
 fn canonicalize_with_tail(path: &Path) -> Result<PathBuf, AppError> {

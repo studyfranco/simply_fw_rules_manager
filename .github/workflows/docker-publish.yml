@@ -214,6 +214,7 @@ jobs:
             echo "No tags extracted from metadata." >&2
             exit 1
           fi
+          shopt -s nullglob
           refs=()
           for digest in *; do
             if [[ ! "$digest" =~ ^[0-9a-f]{64}$ ]]; then

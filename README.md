@@ -158,8 +158,8 @@ All configuration supports **Docker Secrets** with the following precedence orde
 | `HOOK_EXECUTOR_API_KEY` | *(unset)* | API key used to authenticate against `simply_hook_executor`. |
 | `HOOK_EXECUTOR_SIGNING_SECRET` | *(unset)* | HMAC signing secret used for calls to `simply_hook_executor`. |
 | `TRUSTED_PROXIES` | *(empty)* | Comma-separated CIDRs and/or hostnames permitted to supply `X-Forwarded-For` / `X-Real-IP`. |
-| `INITIAL_MASTER_KEY` | *(unset)* | Deterministic bootstrap master key (64 hex characters), for test/CI only. |
-| `INITIAL_MASTER_SIGNING_SECRET` | *(unset)* | The bootstrap key's HMAC signing secret (64 hex characters), for test/CI only. |
+| `INITIAL_MASTER_KEY` | *(unset)* | Bootstrap master key (64 hex characters); required on first boot when no Master key exists (or via `MASTER_API_KEY` / `*_FILE`). |
+| `INITIAL_MASTER_SIGNING_SECRET` | *(unset)* | The bootstrap key's HMAC signing secret (64 hex characters); required on first boot when no Master key exists (or via `MASTER_SIGNING_SECRET` / `*_FILE`). |
 | `RUST_LOG` | `info` | Standard `tracing-subscriber` env filter (e.g. `info`, `simply_fw_rules_manager=debug`). |
 
 ---

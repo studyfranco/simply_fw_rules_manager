@@ -688,8 +688,7 @@ WWopenPortUDP=("53" "123")
     #[test]
     fn resolve_import_cipher_fails_closed_on_invalid_config() {
         let err = resolve_import_cipher(Err(crate::crypto::CryptoError::InvalidKey))
-            .err()
-            .expect("invalid encryption key must fail closed");
+            .expect_err("invalid encryption key must fail closed");
         assert!(err.to_string().contains("invalid encryption configuration"));
         assert!(matches!(
             resolve_import_cipher(Ok(crate::crypto::SecretCipher::Plaintext)),

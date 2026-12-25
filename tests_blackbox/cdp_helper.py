@@ -17,6 +17,7 @@ import json
 import logging
 import os
 import re
+import select
 import shutil
 import socket
 import struct
@@ -291,39 +292,61 @@ class HeadlessChromium:
         if os.environ.get("CHROMIUM_NO_SANDBOX") == "1" or (hasattr(os, "geteuid") and os.geteuid() == 0):
             args.insert(2, "--no-sandbox")
 
-        self.proc = subprocess.Popen(
-            args,
-            stdout=subprocess.PIPE,
-            stderr=subprocess.STDOUT,
-            text=True,
-        )
-        assert self.proc.stdout is not None
-        deadline = time.monotonic() + 15.0
-        while time.monotonic() < deadline:
-            line = self.proc.stdout.readline()
-            if not line:
-                if self.proc.poll() is not None:
-                    raise RuntimeError(f"Chromium exited early with code {self.proc.returncode}")
-                time.sleep(0.05)
-                continue
-            m = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", line)
-            if m:
-                self.debug_port = int(m.group(1))
-                break
-        if self.debug_port is None:
-            raise RuntimeError("Timed out waiting for Chromium DevTools port")
+        try:
+            self.proc = subprocess.Popen(
+                args,
+                stdout=subprocess.PIPE,
+                stderr=subprocess.STDOUT,
+                text=True,
+            )
+            assert self.proc.stdout is not None
+            stdout_fd = self.proc.stdout.fileno()
+            buf = ""
+            deadline = time.monotonic() + 15.0
+            while time.monotonic() < deadline:
+                remaining = max(0.05, deadline - time.monotonic())
+                ready, _, _ = select.select([stdout_fd], [], [], min(0.25, remaining))
+                if not ready:
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(f"Chromium exited early with code {self.proc.returncode}")
+                    continue
+                chunk = os.read(stdout_fd, 4096)
+                if not chunk:
+                    if buf:
+                        m = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", buf)
+                        if m:
+                            self.debug_port = int(m.group(1))
+                            break
+                    if self.proc.poll() is not None:
+                        raise RuntimeError(f"Chromium exited early with code {self.proc.returncode}")
+                    time.sleep(0.05)
+                    continue
+                buf += chunk.decode("utf-8", errors="replace")
+                while "\n" in buf:
+                    line, buf = buf.split("\n", 1)
+                    m = re.search(r"DevTools listening on ws://127\.0\.0\.1:(\d+)/", line)
+                    if m:
+                        self.debug_port = int(m.group(1))
+                        break
+                if self.debug_port is not None:
+                    break
+            if self.debug_port is None:
+                raise RuntimeError("Timed out waiting for Chromium DevTools port")
 
-        with _LOCAL_OPENER.open(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
-            targets = json.loads(resp.read().decode("utf-8"))
-        page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
-        if not page_targets:
-            raise RuntimeError(f"No CDP page target found: {targets}")
+            with _LOCAL_OPENER.open(f"http://127.0.0.1:{self.debug_port}/json/list", timeout=5) as resp:
+                targets = json.loads(resp.read().decode("utf-8"))
+            page_targets = [t for t in targets if t.get("type") == "page" and t.get("webSocketDebuggerUrl")]
+            if not page_targets:
+                raise RuntimeError(f"No CDP page target found: {targets}")
 
-        self.page = CDPPage(page_targets[0]["webSocketDebuggerUrl"])
-        self.page.call("Page.enable")
-        self.page.call("Runtime.enable")
-        self.page.call("Log.enable")
-        return self.page
+            self.page = CDPPage(page_targets[0]["webSocketDebuggerUrl"])
+            self.page.call("Page.enable")
+            self.page.call("Runtime.enable")
+            self.page.call("Log.enable")
+            return self.page
+        except BaseException:
+            self.__exit__(None, None, None)
+            raise
 
     def __exit__(self, *_: Any) -> None:
         if self.page is not None:

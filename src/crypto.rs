@@ -111,6 +111,15 @@ pub enum SecretCipher {
     Sealed(Box<XChaCha20Poly1305>),
 }
 
+impl std::fmt::Debug for SecretCipher {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Plaintext => f.write_str("SecretCipher::Plaintext"),
+            Self::Sealed(_) => f.write_str("SecretCipher::Sealed(<redacted>)"),
+        }
+    }
+}
+
 impl SecretCipher {
     /// Builds a cipher from `FW_ENCRYPTION_KEY` (or `SYNC_ENCRYPTION_KEY`), supporting `_FILE`
     /// and `/run/secrets/` Docker secrets.
@@ -221,5 +230,18 @@ mod tests {
         let cipher = SecretCipher::from_hex_key(&key).unwrap();
         let sealed = cipher.seal("secret-123").unwrap();
         assert_eq!(cipher.open(&sealed).unwrap(), "secret-123");
+    }
+
+    #[test]
+    fn secret_cipher_debug_is_redacted() {
+        let key = generate_signing_secret();
+        let cipher = SecretCipher::from_hex_key(&key).unwrap();
+        let dbg = format!("{cipher:?}");
+        assert!(dbg.contains("<redacted>"));
+        assert!(!dbg.contains(&key));
+        assert_eq!(
+            format!("{:?}", SecretCipher::Plaintext),
+            "SecretCipher::Plaintext"
+        );
     }
 }
