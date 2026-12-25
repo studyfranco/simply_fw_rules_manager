@@ -5,6 +5,7 @@ name: CI Web
     tags: ['v*.*.*']
   pull_request:
     branches: [master]
+  workflow_dispatch:
 permissions:
   contents: read
 concurrency:
@@ -17,8 +18,16 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 2
           persist-credentials: false
+      - name: Detect changed scopes
+        id: changes
+        env:
+          BEFORE_SHA: ${{ github.event.before }}
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+        run: bash scripts/ci-changes.sh
       - name: Static WebUI and script syntax checks
+        if: steps.changes.outputs.web == 'true'
         run: |
           set -euo pipefail
           node --check static/app.js
@@ -42,7 +51,7 @@ jobs:
           print("WebUI static contract OK")
           PY
       - name: Dispatch Layer 2 (CI E2E) if all peer checks passed
-        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master'
+        if: success() && github.event_name == 'push' && github.ref == 'refs/heads/master' && steps.changes.outputs.rust == 'true'
         env:
           API_TOKEN: ${{ github.token }}
           REG_TOKEN: ${{ secrets.REGISTRY_TOKEN }}

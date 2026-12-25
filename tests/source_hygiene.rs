@@ -1389,7 +1389,7 @@ fn lockfile_excludes_retired_dependencies() {
 
 #[test]
 fn audit_gates_deny_warnings_without_exceptions() {
-    let ignore = regex(r"--ignore\s+RUSTSEC-|\bignore\s*[:=]");
+    let ignore = regex(r"--ignore(?:\s+|=)RUSTSEC-|(?:^|[^A-Za-z0-9_-])ignore\s*[:=]");
     for path in [PathBuf::from(".cargo/audit.toml")]
         .into_iter()
         .chain(files_under(".github/workflows", true))
