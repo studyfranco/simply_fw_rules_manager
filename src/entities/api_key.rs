@@ -86,6 +86,7 @@ pub struct Model {
     #[sea_orm(unique)]
     pub key_hash: String,
     /// Sealed (`v1.xchacha20poly1305...` or `v1.plain...`) HMAC signing secret.
+    #[sea_orm(column_type = "Text", nullable)]
     pub signing_secret: Option<String>,
     /// First 8 characters of the API key for audit attribution.
     pub prefix: String,
@@ -104,6 +105,7 @@ pub struct Model {
     /// Delegating parent key (`ON DELETE CASCADE`).
     pub parent_key_id: Option<Uuid>,
     /// Comma-separated IP/CIDR allowlist.
+    #[sea_orm(column_type = "Text", nullable)]
     pub bound_ips: Option<String>,
     /// Creation timestamp.
     pub created_at: OffsetDateTime,

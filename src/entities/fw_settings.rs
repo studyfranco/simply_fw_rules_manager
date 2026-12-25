@@ -52,16 +52,22 @@ pub struct Model {
     /// Comma-separated ISO country codes (`blockedCountry2`).
     pub blocked_country_2: String,
     /// Docker daemon endpoint (`unix:///var/run/docker.sock` or `http://...:2375`).
+    #[sea_orm(column_type = "Text")]
     pub docker_endpoint: String,
     /// Target directory where `firewall.settings`, `firewall.rules.special`, `firewall.get.list` are written.
+    #[sea_orm(column_type = "Text")]
     pub output_dir: String,
     /// Path to `firewall.tools` for parsing utility function documentation and constants.
+    #[sea_orm(column_type = "Text")]
     pub tools_script_path: String,
     /// Optional base URL of `simply_hook_executor`.
+    #[sea_orm(column_type = "Text", nullable)]
     pub hook_executor_url: Option<String>,
     /// Optional API key for `simply_hook_executor`.
+    #[sea_orm(column_type = "Text", nullable)]
     pub hook_executor_api_key: Option<String>,
     /// Optional `SecretCipher`-sealed signing secret for `simply_hook_executor`.
+    #[sea_orm(column_type = "Text", nullable)]
     pub hook_executor_signing_secret: Option<String>,
     /// Hook name in `simply_hook_executor` to reload the firewall.
     pub hook_reload_name: String,

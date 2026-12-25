@@ -19,10 +19,12 @@ pub struct Model {
     /// Protocol (`tcp` or `udp`).
     pub proto: String,
     /// Semicolon-separated list of destination ports (e.g. `"8096"` or `"80;443"`).
+    #[sea_orm(column_type = "Text")]
     pub ports: String,
     /// Administrative enable flag.
     pub enabled: bool,
     /// Optional operator comment.
+    #[sea_orm(column_type = "Text", nullable)]
     pub comment: Option<String>,
     /// Sort order for deterministic output in `firewall.settings`.
     pub sort_order: i32,

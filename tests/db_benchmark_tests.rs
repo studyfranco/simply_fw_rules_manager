@@ -22,15 +22,21 @@ fn micros_to_f64(micros: u128) -> f64 {
     f64::from(u32::try_from(micros).unwrap_or(u32::MAX))
 }
 
+/// Timing comparison for a single before/after database benchmark.
 #[derive(Debug)]
 pub struct BenchmarkResult {
+    /// Human-readable benchmark label.
     pub name: &'static str,
+    /// Baseline duration in microseconds.
     pub before_micros: u128,
+    /// Optimized duration in microseconds.
     pub after_micros: u128,
+    /// Ratio of `before_micros` over `after_micros`.
     pub speedup_ratio: f64,
 }
 
 impl BenchmarkResult {
+    /// Constructs a [`BenchmarkResult`] and computes its speedup ratio.
     #[must_use]
     pub fn new(name: &'static str, before_micros: u128, after_micros: u128) -> Self {
         let before_f = micros_to_f64(before_micros);

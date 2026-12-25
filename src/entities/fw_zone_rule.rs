@@ -15,12 +15,14 @@ pub struct Model {
     /// Rule kind (`OpenPortsTCP`, `OpenPortsUDP`, `RedirectPortTCP`, `RedirectPortUDP`, `DnatPortTCP`, `DnatPortUDP`, `DockerTCP`, `DockerUDP`).
     pub rule_kind: String,
     /// Raw rule value (e.g. `"443"` or `"443,ext,traefik,443"`).
+    #[sea_orm(column_type = "Text")]
     pub value: String,
     /// Extracted target container name when `rule_kind` is `DockerTCP` or `DockerUDP`.
     pub container_name: Option<String>,
     /// Administrative enable flag.
     pub enabled: bool,
     /// Optional operator comment.
+    #[sea_orm(column_type = "Text", nullable)]
     pub comment: Option<String>,
     /// Sort order for deterministic output in `firewall.settings`.
     pub sort_order: i32,

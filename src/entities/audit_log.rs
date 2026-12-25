@@ -19,6 +19,7 @@ pub struct Model {
     /// Standardized action code.
     pub action: String,
     /// Target resource identifier.
+    #[sea_orm(column_type = "Text", nullable)]
     pub target_resource: Option<String>,
     /// Structured details of the action.
     #[sea_orm(column_type = "Text", nullable)]
