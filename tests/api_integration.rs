@@ -1427,3 +1427,104 @@ async fn lot_b_write_bundle_rejects_symlinks_and_resolve_blocks_imds() {
         );
     }
 }
+
+async fn post_zone_rule(app: &axum::Router, zone: &str, kind: &str, val: &str) -> StatusCode {
+    let (st, _) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "POST",
+                "/api/firewall/zones",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&json!({ "zone": zone, "rule_kind": kind, "value": val })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    st
+}
+
+#[tokio::test]
+async fn unified_rule_modes_and_ip_autor_dnat_merge_dedup() {
+    let (app, _state) = setup_test_env().await;
+
+    // 1. Seed a baseline IPAutorDnatPortTCP rule via settings.
+    let (st, _) = response_json(
+        app.clone()
+            .oneshot(signed_request(
+                "PUT",
+                "/api/firewall/settings",
+                TEST_MASTER_KEY,
+                TEST_MASTER_SECRET,
+                Some(&json!({
+                    "ip_autor_dnat_port_tcp": ["47989,lan0,192.0.2.20,,47989"]
+                })),
+            ))
+            .await
+            .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 2. ip_autor rejects OpenPortsTCP / RedirectPortUDP (not supported by scripts_etc/firewall).
+    for (kind, val) in [("OpenPortsTCP", "8080"), ("RedirectPortUDP", "8080,8443")] {
+        let st = post_zone_rule(&app, "ip_autor", kind, val).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "ip_autor must reject {kind}");
+    }
+
+    // 3. Create rules across all 3 operator needs: host open/redirect, DNAT host (incl. ip_autor dup + new), Docker NAT.
+    for (zone, kind, val) in [
+        ("ip_autor", "DnatPortTCP", "47989,lan0,192.0.2.20,,47989"), // duplicate of settings
+        ("ip_autor", "DnatPortTCP", "47984,lan0,192.0.2.20,,47984"), // extra rule
+        ("open", "OpenPortsTCP", "2222"),
+        ("open", "RedirectPortTCP", "8080,8443"),
+        ("open", "DnatPortTCP", "9443,lan0,192.0.2.30,,443"),
+        ("ww", "DockerTCP", "8443,ext,nginx-proxy,443"),
+    ] {
+        let st = post_zone_rule(&app, zone, kind, val).await;
+        assert_eq!(
+            st,
+            StatusCode::CREATED,
+            "failed creating {zone}/{kind}: {val}"
+        );
+    }
+
+    // 4. Preview emits exact scripts_etc/firewall syntax with deduplicated IPAutorDnatPortTCP and no container IP.
+    let (st, preview) = response_json(
+        app.oneshot(signed_request(
+            "GET",
+            "/api/firewall/preview",
+            TEST_MASTER_KEY,
+            TEST_MASTER_SECRET,
+            None,
+        ))
+        .await
+        .unwrap(),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let fw_settings = preview["firewall_settings"].as_str().expect("settings str");
+    let find_line = |prefix: &str| {
+        fw_settings
+            .lines()
+            .find(|l| l.starts_with(prefix))
+            .unwrap_or_else(|| panic!("missing line starting with {prefix} in:\n{fw_settings}"))
+    };
+    let ip_autor_dnat_line = find_line("declare -a IPAutorDnatPortTCP=(");
+    assert_eq!(
+        ip_autor_dnat_line
+            .matches("\"47989,lan0,192.0.2.20,,47989\"")
+            .count(),
+        1,
+        "duplicate IPAutorDnatPortTCP entry must be deduplicated: {ip_autor_dnat_line}"
+    );
+    assert!(
+        ip_autor_dnat_line.contains("\"47984,lan0,192.0.2.20,,47984\""),
+        "zone ip_autor DnatPortTCP entry must be merged: {ip_autor_dnat_line}"
+    );
+    assert!(find_line("declare -a openPortTCP=(").contains("\"2222\""));
+    assert!(find_line("declare -a redirectPortTCP=(").contains("\"8080,8443\""));
+    assert!(find_line("declare -a dnatPortTCP=(").contains("\"9443,lan0,192.0.2.30,,443\""));
+    assert!(find_line("declare -a WWDockerTCP=(").contains("\"8443,ext,nginx-proxy,443\""));
+}

@@ -231,6 +231,55 @@ class ApiBlackboxTests(unittest.TestCase):
             master.json("DELETE", f"/api/firewall/zones/{z_stopped['id']}", expected_status=(200, 204))
             master.json("DELETE", f"/api/firewall/docker-rules/{dr['id']}", expected_status=(200, 204))
 
+        # REQ-006: ip_autor accepts DnatPortTCP/DockerTCP and rejects OpenPorts*/RedirectPort*
+        z_ip_dnat = master.json(
+            "POST",
+            "/api/firewall/zones",
+            {
+                "zone": "ip_autor",
+                "rule_kind": "DnatPortTCP",
+                "value": "443,lan0,192.0.2.25,,8443",
+                "enabled": True,
+                "comment": "bb ip_autor dnat",
+                "sort_order": 52,
+            },
+            expected_status=201,
+        )
+        z_ip_docker = master.json(
+            "POST",
+            "/api/firewall/zones",
+            {
+                "zone": "ip_autor",
+                "rule_kind": "DockerTCP",
+                "value": "8443,ext,simply_dns_list,3005",
+                "enabled": True,
+                "comment": "bb ip_autor docker",
+                "sort_order": 53,
+            },
+            expected_status=201,
+        )
+        try:
+            for bad_kind, bad_val in (
+                ("OpenPortsTCP", "22"),
+                ("RedirectPortTCP", "80,8080"),
+            ):
+                bad_status, _, _ = master.request(
+                    "POST",
+                    "/api/firewall/zones",
+                    json_body={
+                        "zone": "ip_autor",
+                        "rule_kind": bad_kind,
+                        "value": bad_val,
+                        "enabled": True,
+                        "comment": f"bb reject {bad_kind}",
+                        "sort_order": 54,
+                    },
+                )
+                self.assertIn(bad_status, (400, 422), f"ip_autor should reject {bad_kind}")
+        finally:
+            master.json("DELETE", f"/api/firewall/zones/{z_ip_dnat['id']}", expected_status=(200, 204))
+            master.json("DELETE", f"/api/firewall/zones/{z_ip_docker['id']}", expected_status=(200, 204))
+
     @req("REQ-009")
     def test_special_rules_3_stage_validation_and_tools(self) -> None:
         master: CanonicalClient = CTX["daemon"].client()

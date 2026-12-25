@@ -585,9 +585,14 @@ fn apply_zone_rule_payload(
             "Invalid rule_kind '{rule_kind}'; expected one of {VALID_RULE_KINDS:?}"
         )));
     }
-    if zone == "ip_autor" && rule_kind != "DockerTCP" && rule_kind != "DockerUDP" {
+    if zone == "ip_autor"
+        && !matches!(
+            rule_kind.as_str(),
+            "DockerTCP" | "DockerUDP" | "DnatPortTCP" | "DnatPortUDP"
+        )
+    {
         return Err(AppError::InvalidInput(
-            "Zone 'ip_autor' only supports DockerTCP and DockerUDP zone rules (use IPAutor settings for DNAT/trusted IPs)"
+            "Zone 'ip_autor' only supports DnatPortTCP, DnatPortUDP, DockerTCP, and DockerUDP rules (scripts_etc/firewall has no IPAutorOpenPorts*/IPAutorRedirectPort* arrays)"
                 .to_owned(),
         ));
     }

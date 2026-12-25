@@ -1079,22 +1079,166 @@ function openEditorModal(modal, title, content, cancelId) {
   return close;
 }
 
+function parseZoneRuleToFormState(existing) {
+  const kind = existing?.rule_kind || "DockerTCP";
+  const value = existing?.value || "";
+  const proto = kind.endsWith("UDP") ? "UDP" : "TCP";
+  const parts = value.split(",").map((s) => s.trim());
+  const state = {
+    zone: existing?.zone || "open",
+    mode: "docker",
+    proto,
+    kind,
+    hostPort: "",
+    hostRedirectPort: "",
+    dnatPortIn: "",
+    dnatIface: "",
+    dnatIpv4: "",
+    dnatIpv6: "",
+    dnatPortTarget: "",
+    dockerExtPort: "",
+    dockerNet: "",
+    dockerContainer: "",
+    dockerPort: "",
+  };
+  if (kind.startsWith("OpenPorts")) {
+    state.mode = "host";
+    state.hostPort = value;
+  } else if (kind.startsWith("RedirectPort")) {
+    state.mode = "host";
+    state.hostPort = parts[0] || "";
+    state.hostRedirectPort = parts[1] || "";
+  } else if (kind.startsWith("DnatPort")) {
+    state.mode = "dnat";
+    state.dnatPortIn = parts[0] || "";
+    state.dnatIface = parts[1] || "";
+    state.dnatIpv4 = parts[2] || "";
+    state.dnatIpv6 = parts[3] || "";
+    state.dnatPortTarget = parts[4] || "";
+  } else {
+    state.mode = "docker";
+    state.dockerExtPort = parts[0] || "";
+    state.dockerNet = parts[1] || "";
+    state.dockerContainer = parts[2] || "";
+    state.dockerPort = parts[3] || "";
+  }
+  return state;
+}
+
 function showZoneRuleForm(existing) {
   const modal = document.getElementById("zone-rule-modal");
-  const close = openEditorModal(modal, existing ? "Modifier la Règle de Zone" : "Nouvelle Règle de Zone", `
+  const initial = parseZoneRuleToFormState(existing);
+  const close = openEditorModal(modal, existing ? "Modifier la Règle Firewall" : "Nouvelle Règle Firewall", `
     <form id="zone-rule-editor-form">
-      <div class="grid-2 mt-3">
+      <div class="grid-2 mt-2">
         <div class="form-group">
-          <label for="zr-zone">Zone</label>
+          <label for="zr-zone">Zone réseau</label>
           <select id="zr-zone" class="input-field" required>
-            ${["ip_autor", "internal", "local", "open", "ww"]
-              .map((z) => `<option value="${z}" ${existing && existing.zone === z ? "selected" : ""}>${z}</option>`)
+            ${[
+              ["open", "open — Externe (filtré GeoIP countryOpenPort)"],
+              ["ww", "ww — WorldWide (toutes origines)"],
+              ["local", "local — Interfaces locales"],
+              ["internal", "internal — Interfaces internes / VPN"],
+              ["ip_autor", "ip_autor — IPs de confiance (DNAT & Docker)"],
+            ]
+              .map(([z, label]) => `<option value="${z}" ${initial.zone === z ? "selected" : ""}>${label}</option>`)
               .join("")}
           </select>
         </div>
         <div class="form-group">
-          <label for="zr-kind">Type de Règle</label>
-          <select id="zr-kind" class="input-field" required>
+          <label for="zr-proto">Protocole</label>
+          <select id="zr-proto" class="input-field">
+            <option value="TCP" ${initial.proto === "TCP" ? "selected" : ""}>TCP</option>
+            <option value="UDP" ${initial.proto === "UDP" ? "selected" : ""}>UDP</option>
+          </select>
+        </div>
+      </div>
+
+      <div class="form-group mt-2">
+        <label>Que souhaitez-vous faire ?</label>
+        <div class="rule-mode-selector" role="group" aria-label="Type de règle firewall">
+          <button type="button" class="rule-mode-btn" data-zr-mode="host">
+            <span class="rule-mode-title">Port sur l'host</span>
+            <span class="rule-mode-desc">Ouvrir un port entrant sur ce serveur (ou redirection locale)</span>
+          </button>
+          <button type="button" class="rule-mode-btn" data-zr-mode="dnat">
+            <span class="rule-mode-title">NAT vers un autre host</span>
+            <span class="rule-mode-desc">Rediriger un port vers une IP externe/LAN/VM (DNAT)</span>
+          </button>
+          <button type="button" class="rule-mode-btn" data-zr-mode="docker">
+            <span class="rule-mode-title">NAT vers un conteneur Docker</span>
+            <span class="rule-mode-desc">Par nom + réseau + ports (sans IP, validé via Docker)</span>
+          </button>
+        </div>
+        <small id="zr-mode-hint" class="field-hint"></small>
+      </div>
+
+      <div id="zr-host-panel" class="rule-mode-panel">
+        <div class="rule-mode-grid rule-mode-grid-host">
+          <div class="form-group">
+            <label for="zr-host-port">Port (ou plage) sur l'host</label>
+            <input type="text" id="zr-host-port" class="input-field font-mono" value="${escapeHtml(initial.hostPort)}" placeholder="Ex: 443 ou 8000:8010">
+          </div>
+          <div class="form-group">
+            <label for="zr-host-redirect-port">Port cible local (optionnel)</label>
+            <input type="text" id="zr-host-redirect-port" class="input-field font-mono" value="${escapeHtml(initial.hostRedirectPort)}" placeholder="Vide = ouverture directe">
+          </div>
+        </div>
+        <small class="field-hint">Si le port cible est renseigné et différent du port entrant, génère <code>RedirectPortTCP/UDP</code> ; sinon <code>OpenPortsTCP/UDP</code>.</small>
+      </div>
+
+      <div id="zr-dnat-panel" class="rule-mode-panel">
+        <div class="rule-mode-grid rule-mode-grid-dnat">
+          <div class="form-group">
+            <label for="zr-dnat-port-in">Port entrant</label>
+            <input type="text" id="zr-dnat-port-in" class="input-field font-mono" value="${escapeHtml(initial.dnatPortIn)}" placeholder="Ex: 47989">
+          </div>
+          <div class="form-group">
+            <label for="zr-dnat-iface">Interface de sortie</label>
+            <input type="text" id="zr-dnat-iface" class="input-field font-mono" value="${escapeHtml(initial.dnatIface)}" placeholder="Ex: virbr1 ou lan0">
+          </div>
+          <div class="form-group">
+            <label for="zr-dnat-port-target">Port cible</label>
+            <input type="text" id="zr-dnat-port-target" class="input-field font-mono" value="${escapeHtml(initial.dnatPortTarget)}" placeholder="Ex: 47989">
+          </div>
+          <div class="form-group">
+            <label for="zr-dnat-ipv4">IPv4 cible</label>
+            <input type="text" id="zr-dnat-ipv4" class="input-field font-mono" value="${escapeHtml(initial.dnatIpv4)}" placeholder="Ex: 192.0.2.10">
+          </div>
+          <div class="form-group">
+            <label for="zr-dnat-ipv6">IPv6 cible (optionnelle)</label>
+            <input type="text" id="zr-dnat-ipv6" class="input-field font-mono" value="${escapeHtml(initial.dnatIpv6)}" placeholder="Ex: 2001:db8::10">
+          </div>
+        </div>
+        <small class="field-hint">Format <code>portIN,interOUT,IPv4,IPv6,portTarget</code>. Note : <code>scripts_etc/firewall</code> applique la règle DNAT IPv4 sans condition sur le champ IPv4 — renseignez une IPv4 cible.</small>
+      </div>
+
+      <div id="zr-docker-panel" class="rule-mode-panel">
+        <div class="rule-mode-grid rule-mode-grid-docker">
+          <div class="form-group">
+            <label for="zr-helper-extport">Port externe</label>
+            <input type="text" id="zr-helper-extport" class="input-field font-mono" value="${escapeHtml(initial.dockerExtPort)}" placeholder="Ex: 443" aria-label="Port externe">
+          </div>
+          <div class="form-group">
+            <label for="zr-helper-net">Réseau Docker</label>
+            <input type="text" id="zr-helper-net" list="dl-networks" class="input-field font-mono" value="${escapeHtml(initial.dockerNet)}" placeholder="Ex: ext ou isolate" aria-label="Réseau Docker">
+          </div>
+          <div class="form-group">
+            <label for="zr-helper-container">Conteneur Docker (nom)</label>
+            <input type="text" id="zr-helper-container" list="dl-containers" class="input-field font-mono" value="${escapeHtml(initial.dockerContainer)}" placeholder="Ex: traefik" aria-label="Nom du conteneur">
+          </div>
+          <div class="form-group">
+            <label for="zr-helper-cport">Port du conteneur</label>
+            <input type="text" id="zr-helper-cport" class="input-field font-mono" value="${escapeHtml(initial.dockerPort)}" placeholder="Ex: 443" aria-label="Port cible">
+          </div>
+        </div>
+        <small class="field-hint">Aucune IP de conteneur n'est stockée : seuls le nom, le réseau et les ports sont générés. La découverte Docker (<code>tcp://dockersocprox:2375</code>) sert à l'autocomplétion et à valider la présence du conteneur lors de la génération.</small>
+      </div>
+
+      <div class="rule-syntax-preview">
+        <div class="rule-syntax-meta">
+          <label for="zr-value">Aperçu syntaxe <code>firewall.settings</code></label>
+          <select id="zr-kind" class="input-field font-mono input-order-wide" aria-label="Type de règle" required>
             ${[
               "DockerTCP",
               "DockerUDP",
@@ -1105,60 +1249,143 @@ function showZoneRuleForm(existing) {
               "DnatPortTCP",
               "DnatPortUDP",
             ]
-              .map((k) => `<option value="${k}" ${existing && existing.rule_kind === k ? "selected" : ""}>${k}</option>`)
+              .map((k) => `<option value="${k}" ${initial.kind === k ? "selected" : ""}>${k}</option>`)
               .join("")}
           </select>
         </div>
-        <div class="form-group">
-          <label for="zr-value">Valeur Brute (ou utilisez l'assistant Docker ci-dessous)</label>
-          <input type="text" id="zr-value" class="input-field font-mono" value="${escapeHtml(existing ? existing.value : "")}" placeholder="Ex: 443 ou 443,ext,traefik,443" required>
-          <small class="field-hint">Format Docker: <code>port_ext,réseau,conteneur,port_conteneur</code> | Port hôte: <code>80</code> | Redirect: <code>80,8080</code> | DNAT: <code>80,iface,ipv4,ipv6,8080</code></small>
-        </div>
+        <input type="text" id="zr-value" class="input-field font-mono" value="${escapeHtml(existing ? existing.value : "")}" placeholder="Ex: 443 ou 443,ext,traefik,443" required>
+      </div>
+
+      <div class="grid-2 mt-2">
         <div class="form-group">
           <label for="zr-comment">Commentaire (optionnel)</label>
           <input type="text" id="zr-comment" class="input-field" value="${escapeHtml(existing?.comment || "")}">
         </div>
-        <div class="form-group form-group-grow">
-          <label>Assistant rapide règle Docker (remplit automatiquement la valeur)</label>
-          <div class="helper-grid">
-            <input type="text" id="zr-helper-extport" class="input-field font-mono" placeholder="Port ext (443)" aria-label="Port externe">
-            <input type="text" id="zr-helper-net" list="dl-networks" class="input-field font-mono" placeholder="Réseau (ext)" aria-label="Réseau Docker">
-            <input type="text" id="zr-helper-container" list="dl-containers" class="input-field font-mono" placeholder="Conteneur" aria-label="Nom du conteneur">
-            <input type="text" id="zr-helper-cport" class="input-field font-mono" placeholder="Port cible" aria-label="Port cible">
-          </div>
-        </div>
-        <div class="form-group form-group-grow form-inline-row">
+        <div class="form-group form-inline-row form-inline-end">
           <label class="checkbox-container"><input type="checkbox" id="zr-enabled" ${!existing || existing.enabled ? "checked" : ""}> <span>Règle activée</span></label>
           <label for="zr-order">Ordre:</label>
           <input type="number" id="zr-order" class="input-field font-mono input-order" value="${existing ? existing.sort_order : 100}">
         </div>
       </div>
       <div class="form-actions mt-3">
-        <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer"}</button>
+        <button type="submit" class="btn btn-primary">${existing ? "Mettre à jour" : "Créer la règle"}</button>
         <button type="button" id="zr-cancel" class="btn btn-cancel">Annuler</button>
       </div>
     </form>
   `, "zr-cancel");
 
-  const updateFromHelper = () => {
-    const ep = document.getElementById("zr-helper-extport").value.trim();
-    const net = document.getElementById("zr-helper-net").value.trim();
-    const c = document.getElementById("zr-helper-container").value.trim();
-    const cp = document.getElementById("zr-helper-cport").value.trim();
-    if (ep && net && c && cp) {
-      document.getElementById("zr-value").value = `${ep},${net},${c},${cp}`;
+  let activeMode = initial.mode;
+  const zoneEl = document.getElementById("zr-zone");
+  const protoEl = document.getElementById("zr-proto");
+  const kindEl = document.getElementById("zr-kind");
+  const valueEl = document.getElementById("zr-value");
+  const hintEl = document.getElementById("zr-mode-hint");
+  const hostPanel = document.getElementById("zr-host-panel");
+  const dnatPanel = document.getElementById("zr-dnat-panel");
+  const dockerPanel = document.getElementById("zr-docker-panel");
+  const modeButtons = Array.from(modal.querySelectorAll("[data-zr-mode]"));
+
+  const syncModeUi = (shouldRebuildValue) => {
+    const isIpAutor = zoneEl.value === "ip_autor";
+    if (isIpAutor && activeMode === "host") {
+      activeMode = "dnat";
+    }
+    modeButtons.forEach((btn) => {
+      const m = btn.dataset.zrMode;
+      const disabled = isIpAutor && m === "host";
+      btn.disabled = disabled;
+      btn.classList.toggle("active", m === activeMode);
+      btn.setAttribute("aria-pressed", String(m === activeMode));
+    });
+    hintEl.textContent = isIpAutor
+      ? "Zone ip_autor : scripts_etc/firewall expose uniquement IPAutorDnatPort* et IPAutorDocker* (les ports host sont déjà autorisés pour IPAutor)."
+      : "";
+    hostPanel.classList.toggle("hidden", activeMode !== "host");
+    dnatPanel.classList.toggle("hidden", activeMode !== "dnat");
+    dockerPanel.classList.toggle("hidden", activeMode !== "docker");
+
+    const proto = protoEl.value === "UDP" ? "UDP" : "TCP";
+    if (activeMode === "host") {
+      const port = document.getElementById("zr-host-port").value.trim();
+      const target = document.getElementById("zr-host-redirect-port").value.trim();
+      const isRedirect = Boolean(target && target !== port);
+      kindEl.value = `${isRedirect ? "RedirectPort" : "OpenPorts"}${proto}`;
+      if (shouldRebuildValue && port) {
+        valueEl.value = isRedirect ? `${port},${target}` : port;
+      }
+    } else if (activeMode === "dnat") {
+      kindEl.value = `DnatPort${proto}`;
+      if (shouldRebuildValue) {
+        const pIn = document.getElementById("zr-dnat-port-in").value.trim();
+        const iface = document.getElementById("zr-dnat-iface").value.trim();
+        const ip4 = document.getElementById("zr-dnat-ipv4").value.trim();
+        const ip6 = document.getElementById("zr-dnat-ipv6").value.trim();
+        const pOut = document.getElementById("zr-dnat-port-target").value.trim();
+        if (pIn || iface || ip4 || ip6 || pOut) {
+          valueEl.value = `${pIn},${iface},${ip4},${ip6},${pOut}`;
+        }
+      }
+    } else {
+      kindEl.value = `Docker${proto}`;
+      if (shouldRebuildValue) {
+        const ep = document.getElementById("zr-helper-extport").value.trim();
+        const net = document.getElementById("zr-helper-net").value.trim();
+        const c = document.getElementById("zr-helper-container").value.trim();
+        const cp = document.getElementById("zr-helper-cport").value.trim();
+        if (ep || net || c || cp) {
+          valueEl.value = `${ep},${net},${c},${cp}`;
+        }
+      }
     }
   };
-  ["zr-helper-extport", "zr-helper-net", "zr-helper-container", "zr-helper-cport"].forEach((id) => {
-    document.getElementById(id).addEventListener("input", updateFromHelper);
+
+  modeButtons.forEach((btn) => {
+    btn.addEventListener("click", () => {
+      if (btn.disabled) return;
+      activeMode = btn.dataset.zrMode;
+      syncModeUi(true);
+    });
   });
+
+  zoneEl.addEventListener("change", () => syncModeUi(false));
+  protoEl.addEventListener("change", () => syncModeUi(false));
+  kindEl.addEventListener("change", () => {
+    const k = kindEl.value;
+    protoEl.value = k.endsWith("UDP") ? "UDP" : "TCP";
+    if (k.startsWith("OpenPorts") || k.startsWith("RedirectPort")) {
+      activeMode = "host";
+    } else if (k.startsWith("DnatPort")) {
+      activeMode = "dnat";
+    } else {
+      activeMode = "docker";
+    }
+    syncModeUi(false);
+  });
+
+  [
+    "zr-host-port",
+    "zr-host-redirect-port",
+    "zr-dnat-port-in",
+    "zr-dnat-iface",
+    "zr-dnat-ipv4",
+    "zr-dnat-ipv6",
+    "zr-dnat-port-target",
+    "zr-helper-extport",
+    "zr-helper-net",
+    "zr-helper-container",
+    "zr-helper-cport",
+  ].forEach((id) => {
+    document.getElementById(id).addEventListener("input", () => syncModeUi(true));
+  });
+
+  syncModeUi(false);
 
   bindEntityModalForm("zone-rule-editor-form", {
     endpoint: "/api/firewall/zones",
     existing,
     buildPayload: () => ({
-      zone: document.getElementById("zr-zone").value,
-      rule_kind: document.getElementById("zr-kind").value,
+      zone: zoneEl.value,
+      rule_kind: kindEl.value,
       value: getTrimmed("zr-value"),
       enabled: document.getElementById("zr-enabled").checked,
       comment: getTrimmed("zr-comment") || null,

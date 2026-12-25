@@ -242,12 +242,35 @@ impl ScriptWriter<'_> {
     }
 }
 
+fn merge_unique_strings(primary: &[String], extra: &[String]) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(primary.len() + extra.len());
+    let mut merged = Vec::with_capacity(primary.len() + extra.len());
+    for item in primary.iter().chain(extra.iter()) {
+        if seen.insert(item.as_str()) {
+            merged.push(item.clone());
+        }
+    }
+    merged
+}
+
 fn render_settings_script(
     settings: &fw_settings::Model,
     active_inter_strings: &[String],
     zone_buckets: &BTreeMap<(&str, &str), Vec<String>>,
 ) -> Result<String, AppError> {
     let cfg = parse_validated_settings(settings)?;
+    let ip_autor_dnat_tcp = merge_unique_strings(
+        &cfg.ip_autor_dnat_tcp,
+        zone_buckets
+            .get(&("ip_autor", "DnatPortTCP"))
+            .map_or(&[][..], Vec::as_slice),
+    );
+    let ip_autor_dnat_udp = merge_unique_strings(
+        &cfg.ip_autor_dnat_udp,
+        zone_buckets
+            .get(&("ip_autor", "DnatPortUDP"))
+            .map_or(&[][..], Vec::as_slice),
+    );
     let mut w = ScriptWriter {
         out: String::with_capacity(2048),
         buckets: zone_buckets,
@@ -274,8 +297,8 @@ fn render_settings_script(
     w.out.push_str("\n# List of trusted IPs\n");
 
     w.arr("IPAutor", &cfg.ip_autor);
-    w.arr("IPAutorDnatPortTCP", &cfg.ip_autor_dnat_tcp);
-    w.arr("IPAutorDnatPortUDP", &cfg.ip_autor_dnat_udp);
+    w.arr("IPAutorDnatPortTCP", &ip_autor_dnat_tcp);
+    w.arr("IPAutorDnatPortUDP", &ip_autor_dnat_udp);
     w.zone("IPAutorDockerTCP", "ip_autor", "DockerTCP");
     w.zone("IPAutorDockerUDP", "ip_autor", "DockerUDP");
     w.out.push('\n');

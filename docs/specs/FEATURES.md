@@ -62,13 +62,14 @@ And invalid IP/CIDR or unsafe path inputs fail closed with HTTP 400 or 422
 ```
 
 ### REQ-006 Zone Port & NAT Rules CRUD and Ordering
-Authorized callers (`can_manage_settings`) shall list, create, update, toggle `enabled`, and delete zone rules across `ip_autor`, `internal`, `local`, `open`, and `ww` for TCP/UDP open ports, redirects, DNAT, and Docker forwards (`DockerTCP`/`DockerUDP`).
+Authorized callers (`can_manage_settings`) shall list, create, update, toggle `enabled`, and delete zone rules across `ip_autor`, `internal`, `local`, `open`, and `ww` for TCP/UDP open ports (`OpenPortsTCP/UDP`), local redirects (`RedirectPortTCP/UDP`), host DNAT (`DnatPortTCP/UDP`), and Docker forwards (`DockerTCP/UDP`). Zone `ip_autor` supports `DnatPortTCP/UDP` (merged deduplicated with `fw_settings.ip_autor_dnat_port_tcp/udp` in `firewall.settings`) and `DockerTCP/UDP`, while rejecting `OpenPorts*`/`RedirectPort*` to match `scripts_etc/firewall`.
 ```gherkin
 Given a caller with can_manage_settings
-When they create a zone rule via POST /api/firewall/zones (e.g. local DockerTCP "3006,ext,simply_dns_list,3005")
+When they create a zone rule via POST /api/firewall/zones (e.g. local DockerTCP "3006,ext,simply_dns_list,3005" or ip_autor DnatPortTCP "443,lan0,192.0.2.20,,443")
 Then GET /api/firewall/zones returns the rule with its parsed fields and live container status
 And PUT /api/firewall/zones/{id} updates enabled/order/value cleanly
 And DELETE /api/firewall/zones/{id} removes the rule from the database
+And POST /api/firewall/zones with zone "ip_autor" and rule_kind "OpenPortsTCP" is rejected with HTTP 400 or 422
 ```
 
 ### REQ-007 Docker Inter-Container Flow Rules (`dockerAccessBetweenThem`)
@@ -81,7 +82,7 @@ And PUT or DELETE /api/firewall/docker-rules/{id} mutates or deletes the rule wi
 ```
 
 ### REQ-008 Live Docker Topology Discovery & Graceful Fallback
-Authorized callers (`can_manage_settings`, `can_manage_special_rules`, or `can_deploy_and_reload`) shall query `GET /api/docker/discovery` to retrieve discovered containers (`running`, `stopped`, attached networks, IPv4/IPv6 addresses) and networks from the configured Unix socket or HTTP TCP Docker proxy, degrading gracefully without 500 errors if the Docker daemon is unreachable.
+Authorized callers (`can_manage_settings`, `can_manage_special_rules`, or `can_deploy_and_reload`) shall query `GET /api/docker/discovery` to retrieve discovered containers (`running`, `stopped`, attached networks) and networks from the configured Unix socket or HTTP TCP Docker proxy (`tcp://dockersocprox:2375` on `isolate` `internal: true`), degrading gracefully without 500 errors if the Docker daemon is unreachable. Docker NAT rules (`DockerTCP`/`DockerUDP`) never store or emit container IP addresses—only `port_ext,network,container_name,port_target`—and discovery is used strictly to validate container presence during rule generation and provide optional UI name completion.
 ```gherkin
 Given a Docker endpoint is configured in fw_settings
 When an authorized caller sends GET /api/docker/discovery against a live or unavailable Docker daemon
@@ -118,11 +119,11 @@ Then SSRF checks fail closed on restricted destinations and valid feeds report e
 ## 4. Artifact Preview, Generation, Import & Hook Execution
 
 ### REQ-011 Live Bundle Preview & Active Container Rule Filtering
-Authorized callers (`can_manage_settings` or `can_deploy_and_reload`) shall retrieve `GET /api/firewall/preview` rendering `firewall.settings`, `firewall.rules.special`, and `firewall.get.list` while filtering `DockerTCP`/`DockerUDP`/`dockerAccessBetweenThem` rules strictly to active `running` containers when Docker is reachable.
+Authorized callers (`can_manage_settings` or `can_deploy_and_reload`) shall retrieve `GET /api/firewall/preview` rendering `firewall.settings`, `firewall.rules.special`, and `firewall.get.list` while validating `DockerTCP`/`DockerUDP`/`dockerAccessBetweenThem` rules against active `running` containers discovered via Docker when reachable (omitting absent/stopped containers) without writing container IP addresses into the generated configuration.
 ```gherkin
 Given enabled Docker rules exist for both a running container and a stopped/missing container against a mock Docker daemon
 When the caller requests GET /api/firewall/preview
-Then the rendered firewall.settings includes only the running container rule and counts skipped inactive rules accurately
+Then the rendered firewall.settings includes only the running container rule (as ext_port,network,container_name,target_port without container IP) and counts skipped inactive rules accurately
 ```
 
 ### REQ-012 In-Place Firewall Bundle Generation on Disk
@@ -183,11 +184,12 @@ Then #dashboard-container becomes visible, #current-key-tier renders as a single
 And invalid credentials surface an error inside #login-error without crashing the UI
 ```
 
-### REQ-018 WebUI Full Tab Workflows, Modals, Breeze Dark Parity & Zero-Overflow Viewports
-The WebUI shall support end-to-end operator workflows across Interfaces & Zones, Docker & Containers, Special Rules (3-stage validator + helper insertion), Blocklists, Deploy & Hook, API Keys (create + one-line ellipsis secret reveal + delete), System Settings, and Audit Logs (6 columns, 5 filters) with Breeze Dark elevated modals (`#383e45`/`#565b63`), transform-free transitions, zero JS console/page errors, and zero horizontal overflow on desktop (`1440x900`) and mobile (`390x844`).
+### REQ-018 WebUI Full Tab Workflows, Unified Rule Modal, Breeze Dark Parity & Zero-Overflow Viewports
+The WebUI shall support end-to-end operator workflows across Interfaces & Zones (including a unified, need-oriented rule creation/edit modal `#zone-rule-modal` switching dynamically between Host Port / Local Redirect, DNAT to Host, and NAT to Docker Container with live `firewall.settings` syntax preview), Docker & Containers, Special Rules (3-stage validator + helper insertion), Blocklists, Deploy & Hook, API Keys (create + one-line ellipsis secret reveal + delete), System Settings, and Audit Logs (6 columns, 5 filters) with comfortable adaptive Breeze Dark elevated modals (`#383e45`/`#565b63`, `width: min(94vw, 820px)`–`880px`, `calc(100vw - 2rem)`, `×`/`Escape` close), transform-free transitions, zero inline styles, zero JS console/page errors, and zero horizontal overflow on desktop (`1440x900`) and mobile (`390x844`).
 ```gherkin
 Given a signed-in Master operator in headless Chromium across desktop (1440x900) and mobile (390x844)
-When the operator navigates every tab, opens/closes key and zone/docker/blocklist modals, validates special rules, triggers generate preview, and filters audit logs
-Then document.documentElement.scrollWidth <= window.innerWidth on all checked views
+When the operator navigates every tab, opens/closes key and zone/docker/blocklist modals, switches between Host, DNAT, and Docker modes inside #zone-rule-modal, validates special rules, triggers generate preview, and filters audit logs
+Then #zone-rule-modal renders comfortably wide on desktop (>= 700px) and updates #zr-kind/#zr-value live for each mode
+And document.documentElement.scrollWidth <= window.innerWidth on all checked views
 And zero uncaught exceptions, zero console errors, and zero HTTP >= 500 responses occur
 ```

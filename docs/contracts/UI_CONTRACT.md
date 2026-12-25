@@ -43,7 +43,12 @@ Maps `REQ-017` and `REQ-018` to exact DOM `#id` / `[data-*]` selectors, Breeze D
 - **Interfaces & Zones (`#tab-settings`)**:
   - Network/GeoIP form: `#settings-network-form`, `#cfg-main-inter`, `#cfg-inter-out`, `#cfg-inter-outside`, `#cfg-inter-intern-local`, `#cfg-inter-local`, `#cfg-inter-dhcp`, `#cfg-inter-norules`, `#cfg-ip-autor`, `#cfg-ip-autor-dnat-tcp`, `#cfg-ip-autor-dnat-udp`, `#cfg-country-open`, `#cfg-blocked-country`, `#cfg-blocked-country-2`.
   - Zone rules: `#zone-filter-select`, `#zone-search-input`, `#btn-new-zone-rule`, row actions `[data-toggle-zone]`, `[data-edit-zone]`, `[data-delete-zone]`.
-  - Zone modal (`#zone-rule-modal`, `#zone-rule-editor-form`): `#zr-zone`, `#zr-kind`, `#zr-value`, `#zr-order`, `#zr-comment`, `#zr-enabled`, `#zr-helper-extport`, `#zr-helper-net`, `#zr-helper-container`, `#zr-helper-cport`, `#zr-cancel`.
+  - Zone modal (`#zone-rule-modal`, `#zone-rule-editor-form`, `width: min(94vw, 880px)` on desktop):
+    - Unified need selector: `[data-zr-mode="host" | "dnat" | "docker"]` (switches visible panels `#zr-host-panel`, `#zr-dnat-panel`, `#zr-docker-panel` and synchronizes `#zr-kind` + `#zr-value` live).
+    - Host mode fields: `#zr-proto`, `#zr-host-port`, `#zr-host-redirect-port` (empty = `OpenPorts*`, set & different = `RedirectPort*`). Disabled when `#zr-zone` is `ip_autor`.
+    - DNAT host mode fields: `#zr-proto`, `#zr-dnat-port-in`, `#zr-dnat-iface`, `#zr-dnat-ipv4`, `#zr-dnat-ipv6`, `#zr-dnat-port-target` (`DnatPort*`).
+    - Docker mode fields: `#zr-proto`, `#zr-helper-extport`, `#zr-helper-net`, `#zr-helper-container`, `#zr-helper-cport` (`Docker*`, stores `port_ext,network,container_name,port_target` — no container IP; Docker discovery via `tcp://dockersocprox:2375` provides autocomplete and generation-time presence validation).
+    - Core synced fields: `#zr-zone`, `#zr-kind`, `#zr-value`, `#zr-order`, `#zr-comment`, `#zr-enabled`, `#zr-cancel`.
   - HTTP: `GET`/`PUT /firewall/settings`, `GET`/`POST /firewall/zones`, `PUT`/`DELETE /firewall/zones/{id}`.
 - **Docker & Containers (`#tab-docker`)**:
   - Networks form: `#docker-networks-settings-form`, `#dk-net-internet`, `#dk-net-access`.

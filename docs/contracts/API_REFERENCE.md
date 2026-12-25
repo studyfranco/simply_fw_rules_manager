@@ -28,7 +28,7 @@ All `/api/*` endpoints require `CANONICAL_V1` HMAC-SHA256 authentication. All re
 - `GET /api/firewall/settings` — Retrieve global network interfaces, Docker network lists, trusted IPs (`IPAutor`), GeoIP country lists, Docker daemon endpoint, target output directory (confined within `FW_OUTPUT_DIR` / configured allowed roots), and `simply_hook_executor` configuration.
 - `PUT /api/firewall/settings` — Update global settings.
 - `GET /api/firewall/zones` — List all zone rules (`ip_autor`, `internal`, `local`, `open`, `ww`), enriched with live Docker container status (`running` / `stopped` / `missing`).
-- `POST /api/firewall/zones` — Create a zone rule (`OpenPortsTCP/UDP`, `RedirectPortTCP/UDP`, `DnatPortTCP/UDP`, `DockerTCP/UDP`).
+- `POST /api/firewall/zones` — Create a zone rule (`OpenPortsTCP/UDP`, `RedirectPortTCP/UDP`, `DnatPortTCP/UDP`, `DockerTCP/UDP`). Zone `ip_autor` accepts `DnatPortTCP/UDP` (merged deduplicated with `fw_settings.ip_autor_dnat_port_tcp/udp` during generation) and `DockerTCP/UDP`, matching `scripts_etc/firewall`.
 - `PUT /api/firewall/zones/{id}` — Update a zone rule (including `enabled` toggle).
 - `DELETE /api/firewall/zones/{id}` — Delete a zone rule.
 - `GET /api/firewall/docker-rules` — List inter-container rules (`dockerAccessBetweenThem`), enriched with live status of both `source_container` and `destination_container`.

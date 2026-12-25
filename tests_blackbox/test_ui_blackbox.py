@@ -489,3 +489,107 @@ class UiBlackboxTests(unittest.TestCase):
             page.drain_events(0.1)
             self.assertEqual(page.page_errors, [], f"Page errors: {page.page_errors}")
             self.assertEqual(page.console_errors, [], f"Console errors: {page.console_errors}")
+
+    @req("REQ-018")
+    def test_unified_zone_rule_modal_modes_and_comfortable_width(self) -> None:
+        with _isolated_daemon() as daemon, HeadlessChromium() as page:
+            self._login_master(page, daemon)
+            page.evaluate("document.querySelector('.tab-btn[data-tab=\"settings\"]').click();")
+            page.wait_for("document.getElementById('tab-settings').classList.contains('active')")
+            page.wait_for("Boolean(document.getElementById('btn-new-zone-rule'))")
+            page.evaluate("document.getElementById('btn-new-zone-rule').click();")
+            page.wait_for("!document.getElementById('zone-rule-modal').classList.contains('hidden')")
+
+            card_width = page.evaluate(
+                "document.querySelector('#zone-rule-modal .modal-card-form').getBoundingClientRect().width"
+            )
+            self.assertGreaterEqual(card_width, 700, f"Zone rule modal too narrow on desktop: {card_width}px")
+
+            # Host mode -> OpenPortsTCP and RedirectPortTCP
+            page.evaluate(
+                """(() => {
+                    document.getElementById('zr-zone').value = 'open';
+                    document.getElementById('zr-zone').dispatchEvent(new Event('change'));
+                    document.querySelector('[data-zr-mode="host"]').click();
+                    const p = document.getElementById('zr-host-port');
+                    p.value = '8080';
+                    p.dispatchEvent(new Event('input'));
+                })()"""
+            )
+            self.assertEqual(page.evaluate("document.getElementById('zr-kind').value"), "OpenPortsTCP")
+            self.assertEqual(page.evaluate("document.getElementById('zr-value').value"), "8080")
+
+            page.evaluate(
+                """(() => {
+                    const r = document.getElementById('zr-host-redirect-port');
+                    r.value = '8443';
+                    r.dispatchEvent(new Event('input'));
+                })()"""
+            )
+            self.assertEqual(page.evaluate("document.getElementById('zr-kind').value"), "RedirectPortTCP")
+            self.assertEqual(page.evaluate("document.getElementById('zr-value').value"), "8080,8443")
+
+            # DNAT host mode -> DnatPortUDP
+            page.evaluate(
+                """(() => {
+                    document.getElementById('zr-proto').value = 'UDP';
+                    document.getElementById('zr-proto').dispatchEvent(new Event('change'));
+                    document.querySelector('[data-zr-mode="dnat"]').click();
+                    for (const [id, val] of [
+                        ['zr-dnat-port-in', '47999'],
+                        ['zr-dnat-iface', 'lan0'],
+                        ['zr-dnat-ipv4', '192.0.2.20'],
+                        ['zr-dnat-ipv6', '2001:db8::20'],
+                        ['zr-dnat-port-target', '47999'],
+                    ]) {
+                        const el = document.getElementById(id);
+                        el.value = val;
+                        el.dispatchEvent(new Event('input'));
+                    }
+                })()"""
+            )
+            self.assertEqual(page.evaluate("document.getElementById('zr-kind').value"), "DnatPortUDP")
+            self.assertEqual(
+                page.evaluate("document.getElementById('zr-value').value"),
+                "47999,lan0,192.0.2.20,2001:db8::20,47999",
+            )
+
+            # Docker mode -> DockerTCP (no container IP)
+            page.evaluate(
+                """(() => {
+                    document.getElementById('zr-proto').value = 'TCP';
+                    document.getElementById('zr-proto').dispatchEvent(new Event('change'));
+                    document.querySelector('[data-zr-mode="docker"]').click();
+                    for (const [id, val] of [
+                        ['zr-helper-extport', '443'],
+                        ['zr-helper-net', 'ext'],
+                        ['zr-helper-container', 'traefik'],
+                        ['zr-helper-cport', '443'],
+                    ]) {
+                        const el = document.getElementById(id);
+                        el.value = val;
+                        el.dispatchEvent(new Event('input'));
+                    }
+                })()"""
+            )
+            self.assertEqual(page.evaluate("document.getElementById('zr-kind').value"), "DockerTCP")
+            self.assertEqual(page.evaluate("document.getElementById('zr-value').value"), "443,ext,traefik,443")
+
+            # ip_autor disables host mode button
+            page.evaluate(
+                """(() => {
+                    const z = document.getElementById('zr-zone');
+                    z.value = 'ip_autor';
+                    z.dispatchEvent(new Event('change'));
+                })()"""
+            )
+            self.assertTrue(page.evaluate("document.querySelector('[data-zr-mode=\"host\"]').disabled"))
+            self.assertFalse(page.evaluate("document.querySelector('[data-zr-mode=\"dnat\"]').disabled"))
+            self.assertFalse(page.evaluate("document.querySelector('[data-zr-mode=\"docker\"]').disabled"))
+
+            # Close via Escape
+            page.evaluate("document.getElementById('zone-rule-modal').dispatchEvent(new KeyboardEvent('keydown', { key: 'Escape', bubbles: true }));")
+            page.wait_for("document.getElementById('zone-rule-modal').classList.contains('hidden')")
+            page.drain_events(0.1)
+            self.assertEqual(page.page_errors, [], f"Page errors: {page.page_errors}")
+            self.assertEqual(page.console_errors, [], f"Console errors: {page.console_errors}")
