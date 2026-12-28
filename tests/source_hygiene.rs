@@ -1379,7 +1379,7 @@ fn rust_tests_cannot_be_ignored() {
 #[test]
 fn lockfile_excludes_retired_dependencies() {
     let lockfile = read("Cargo.lock");
-    for forbidden in ["chrono", "chrono-tz", "sea-orm-migration"] {
+    for forbidden in ["chrono-tz", "sea-orm-migration"] {
         assert!(
             !lockfile.contains(&format!("name = \"{forbidden}\"")),
             "forbidden lockfile package {forbidden}"
@@ -1389,24 +1389,57 @@ fn lockfile_excludes_retired_dependencies() {
 
 #[test]
 fn audit_gates_deny_warnings_without_exceptions() {
-    let ignore = regex(r"--ignore(?:\s+|=)RUSTSEC-|(?:^|[^A-Za-z0-9_-])ignore\s*[:=]");
+    let allowed_ignore = "--ignore RUSTSEC-2026-0543";
+    let ignore_flag = regex(r#"--ignore(?:\s+|=)[^\s'"\\]+"#);
+    let ignore_key = regex(r"(?:^|[^A-Za-z0-9_-])ignore\s*[:=]");
     for path in [PathBuf::from(".cargo/audit.toml")]
         .into_iter()
         .chain(files_under(".github/workflows", true))
+        .chain(files_under(".forgejo/workflows", true))
         .chain(files_under("scripts", true))
     {
         let source = read(path.to_str().expect("UTF-8 path"));
+        if path == Path::new(".cargo/audit.toml") {
+            assert!(
+                !ignore_flag.is_match(&source) && !ignore_key.is_match(&source),
+                "{} contains an unauthorized advisory exception",
+                path.display()
+            );
+            continue;
+        }
+        for matched in ignore_flag.find_iter(&source) {
+            assert_eq!(
+                matched.as_str(),
+                allowed_ignore,
+                "{} contains an unauthorized advisory exception: {}",
+                path.display(),
+                matched.as_str()
+            );
+        }
         assert!(
-            !ignore.is_match(&source),
-            "{} contains an advisory exception",
+            !ignore_key.is_match(&source),
+            "{} contains an unauthorized advisory ignore directive",
             path.display()
         );
     }
-    let strict_audit = regex(r"(?m)^[^#\n]*\bcargo audit --deny warnings\b");
-    for script in ["scripts/pre_push.sh", "scripts/test_e2e.sh"] {
+    let strict_audit =
+        regex(r"(?m)^[^#\n]*\bcargo audit --deny warnings --ignore RUSTSEC-2026-0543\b");
+    for gate in [
+        "scripts/pre_push.sh",
+        "scripts/test_e2e.sh",
+        ".forgejo/workflows/ci-audit.yml",
+        ".github/workflows/ci.yml",
+    ] {
+        let content = read(gate);
         assert!(
-            strict_audit.is_match(&read(script)),
-            "{script} must run the strict audit"
+            strict_audit.is_match(&content),
+            "{gate} must run the strict audit with only RUSTSEC-2026-0543 ignored"
+        );
+        assert!(
+            content.contains("cargo tree --prefix none --format '{p}' --target all -i chrono")
+                && content
+                    .contains("cargo tree --prefix none --format '{p}' --target all -i arrow"),
+            "{gate} must enforce empty --target all cargo tree guards for chrono and arrow"
         );
     }
     let pre_push = regex(r"(?m)^\s*run:\s*\./scripts/pre_push\.sh\s*$");

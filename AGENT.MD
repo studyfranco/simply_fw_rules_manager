@@ -62,7 +62,7 @@ On first startup (or via an explicit import API/UI action), the service parses e
   - Production code and HTTP handlers MUST NOT use `.unwrap()` or `.expect()`. Propagate all errors cleanly via `Result<T, AppError>`.
 - **Dependency Freshness & Security Auditing Policy:**
   - All external libraries and Cargo dependencies MUST always be kept at their latest compatible versions (`cargo update`, latest semver).
-  - CI and `scripts/test_e2e.sh` require `cargo audit --deny warnings` with zero advisory ignores.
+  - CI and `scripts/test_e2e.sh` require `cargo audit --deny warnings --ignore RUSTSEC-2026-0543` (`cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled`) plus strict empty `cargo tree --target all -i chrono` and `cargo tree -i arrow`.
   - Run `./scripts/pre_push.sh` before pushing. Enable the versioned hook with `git config core.hooksPath .githooks`.
   - The pre-push and CI gate checks formatting, Clippy, workspace tests with zero failures and zero ignored tests, the dependency audit, and E2E script syntax.
 

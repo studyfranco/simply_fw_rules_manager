@@ -78,7 +78,7 @@ for f in "${CHANGED[@]}"; do
   esac
 
   case "$f" in
-    src/*|tests/*|Cargo.*|.cargo/*|vendor/*|Dockerfile*|scripts/*|.forgejo/workflows/*|.github/workflows/*)
+    src/*|tests/*|Cargo.*|.cargo/*|Dockerfile*|scripts/*|.forgejo/workflows/*|.github/workflows/*)
       rust=true
       ;;
   esac

@@ -259,8 +259,39 @@ if ! (cd "$PROJECT_ROOT" && { [ -f Cargo.lock ] || cargo generate-lockfile --qui
 fi
 log "Cargo.lock ready."
 
+check_uncompiled() {
+    local label="$1"; shift
+    local out err_file err
+    err_file="$(mktemp)"
+    if out="$("$@" 2>"$err_file")"; then
+        err="$(cat "$err_file")"
+        rm -f -- "$err_file"
+        if [[ -n "$out" ]]; then
+            err "Forbidden dependency '${label}' detected in dependency tree: $out"
+            exit 1
+        fi
+        if [[ "$err" != *"warning: nothing to print."* ]]; then
+            err "Unexpected empty output from '$*' (stderr: $err)"
+            exit 1
+        fi
+    else
+        err="$(cat "$err_file")"
+        rm -f -- "$err_file"
+        if [[ "$err" != *"did not match any packages"* ]]; then
+            err "Unexpected '$*' failure: $err"
+            exit 1
+        fi
+    fi
+}
+log "Verifying chrono and arrow are not compiled in $PROJECT_ROOT ..."
+(
+    cd "$PROJECT_ROOT"
+    check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
+    check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
+)
 log "Running cargo audit in $PROJECT_ROOT ..."
-if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings >"$WORK_DIR/cargo_audit.log" 2>&1); then
+# cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
+if ! (cd "$PROJECT_ROOT" && cargo audit --deny warnings --ignore RUSTSEC-2026-0543 >"$WORK_DIR/cargo_audit.log" 2>&1); then
     err "cargo audit detected vulnerabilities or failed:"
     cat "$WORK_DIR/cargo_audit.log" >&2
     exit 1
