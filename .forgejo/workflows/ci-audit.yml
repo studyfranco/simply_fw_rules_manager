@@ -36,7 +36,7 @@ jobs:
             local label="$1"; shift
             local out err_file err
             err_file="$(mktemp)"
-            if out="$("$@" 2>"$err_file")"; then
+            if out="$(CARGO_TERM_COLOR=never "$@" 2>"$err_file")"; then
               err="$(cat "$err_file")"
               rm -f -- "$err_file"
               if [[ -n "$out" ]]; then
