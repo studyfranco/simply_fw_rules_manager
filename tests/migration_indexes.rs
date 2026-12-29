@@ -11,7 +11,7 @@ async fn migrations_up_and_down_work_cleanly() {
         .await
         .expect("in-memory sqlite connection");
 
-    assert_eq!(Migrator::migrations().len(), 5);
+    assert_eq!(Migrator::migrations().len(), 6);
 
     // Apply all migrations up
     Migrator::up(&db, None).await.expect("migrations up");
@@ -68,19 +68,22 @@ async fn migrations_up_and_down_work_cleanly() {
         );
     }
 
-    // Roll back the text and generated-column migrations.
-    Migrator::down(&db, Some(2))
+    // Roll back the timestamp, text, and generated-column migrations.
+    Migrator::down(&db, Some(3))
         .await
-        .expect("migrations 5 and 4 rollback");
+        .expect("migrations 6, 5 and 4 rollback");
     assert!(
         !has_index(&db, "api_keys", "idx_api_keys_master_marker")
             .await
             .expect("inspect rolled-back marker index")
     );
 
-    Migrator::up(&db, Some(2))
+    Migrator::up(&db, Some(3))
         .await
-        .expect("migrations 4 and 5 re-apply");
+        .expect("migrations 4, 5 and 6 re-apply");
+    Migrator::up(&db, None)
+        .await
+        .expect("repeat migration startup is idempotent");
 
     // Verify idx_api_keys_master_marker enforces unique Master key at database engine level
     let master1 = "INSERT INTO api_keys (id, name, key_hash, prefix, is_master, can_manage_keys, can_manage_settings, can_manage_special_rules, can_manage_blocklists, can_deploy_and_reload, created_at, updated_at) VALUES ('00000000-0000-0000-0000-000000000101', 'M1', 'h101', 'p101', 1, 1, 1, 1, 1, 1, '2026-01-01 00:00:00', '2026-01-01 00:00:00')";
@@ -231,12 +234,9 @@ async fn preserves_legacy_migration_history_and_records_only_pending_versions() 
     }
 
     let before = time::OffsetDateTime::now_utc().unix_timestamp();
-    Migrator::up(&db, None)
+    Migrator::up(&db, Some(1))
         .await
         .expect("apply pending migration");
-    Migrator::up(&db, None)
-        .await
-        .expect("repeat migration startup");
     let after = time::OffsetDateTime::now_utc().unix_timestamp();
 
     let rows = db

@@ -40,9 +40,10 @@ jobs:
       - name: Run cargo-audit
         run: |
           set -euo pipefail
+          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
           check_uncompiled() {
             local label="$1"; shift
-            local out err_file err
+            local out err_file err status=0
             err_file="$(mktemp)"
             if out="$(CARGO_TERM_COLOR=never "$@" 2>"$err_file")"; then
               err="$(cat "$err_file")"
@@ -57,17 +58,17 @@ jobs:
                 exit 1
               fi
             else
+              status=$?
               err="$(cat "$err_file")"
               rm -f -- "$err_file"
-              if [[ "$err" != *"did not match any packages"* ]]; then
-                echo "Unexpected '$*' failure: $err" >&2
+              if [[ "$status" -ne 101 || "$err" != *"did not match any packages"* ]]; then
+                echo "Unexpected '$*' failure (exit ${status}): $err" >&2
                 exit 1
               fi
             fi
           }
           check_uncompiled chrono cargo tree --prefix none --format '{p}' --target all -i chrono
           check_uncompiled arrow cargo tree --prefix none --format '{p}' --target all -i arrow
-          [ -f Cargo.lock ] || cargo generate-lockfile --quiet
           # cargo#10801 / sea-orm 2.0.4 weak edge, uncompiled
           cargo audit --deny warnings --ignore RUSTSEC-2026-0543
 

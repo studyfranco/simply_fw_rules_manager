@@ -4,7 +4,7 @@ use std::{collections::HashSet, future::Future, pin::Pin};
 
 use sea_orm::{
     ActiveModelTrait, ConnectionTrait, DatabaseBackend, DatabaseConnection, DatabaseExecutor,
-    DbErr, EntityTrait, Schema, Set, StatementBuilder, TransactionTrait,
+    DbErr, EntityTrait, QueryResult, Schema, Set, StatementBuilder, TransactionTrait,
 };
 use sea_schema::probe::SchemaProbe;
 use time::OffsetDateTime;
@@ -12,7 +12,7 @@ use time::OffsetDateTime;
 use super::{
     m20260101_000001_create_tables, m20261109_000002_add_performance_indexes,
     m20261110_000003_add_query_optimization_indexes, m20261115_000004_master_marker,
-    m20261119_000005_unify_text_columns,
+    m20261119_000005_unify_text_columns, m20261229_000006_normalize_sqlite_rfc3339_z,
 };
 
 mod history {
@@ -49,6 +49,13 @@ impl<'a> SchemaManager<'a> {
 
     pub(super) async fn execute(&self, statement: impl StatementBuilder) -> Result<(), DbErr> {
         self.db.execute(&statement).await.map(|_| ())
+    }
+
+    pub(super) async fn query_all(
+        &self,
+        statement: impl StatementBuilder,
+    ) -> Result<Vec<QueryResult>, DbErr> {
+        self.db.query_all(&statement).await
     }
 
     /// Checks whether the named table has the named index.
@@ -102,13 +109,14 @@ pub struct Migrator;
 impl Migrator {
     /// Returns the migration registry in application order.
     #[must_use]
-    pub const fn migrations() -> [Migration; 5] {
+    pub const fn migrations() -> [Migration; 6] {
         [
             migration!(m20260101_000001_create_tables),
             migration!(m20261109_000002_add_performance_indexes),
             migration!(m20261110_000003_add_query_optimization_indexes),
             migration!(m20261115_000004_master_marker),
             migration!(m20261119_000005_unify_text_columns),
+            migration!(m20261229_000006_normalize_sqlite_rfc3339_z),
         ]
     }
 

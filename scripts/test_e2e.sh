@@ -261,7 +261,7 @@ log "Cargo.lock ready."
 
 check_uncompiled() {
     local label="$1"; shift
-    local out err_file err
+    local out err_file err status=0
     err_file="$(mktemp)"
     if out="$(CARGO_TERM_COLOR=never "$@" 2>"$err_file")"; then
         err="$(cat "$err_file")"
@@ -275,10 +275,11 @@ check_uncompiled() {
             exit 1
         fi
     else
+        status=$?
         err="$(cat "$err_file")"
         rm -f -- "$err_file"
-        if [[ "$err" != *"did not match any packages"* ]]; then
-            err "Unexpected '$*' failure: $err"
+        if [[ "$status" -ne 101 || "$err" != *"did not match any packages"* ]]; then
+            err "Unexpected '$*' failure (exit ${status}): $err"
             exit 1
         fi
     fi
